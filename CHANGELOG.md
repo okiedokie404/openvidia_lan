@@ -46,6 +46,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/archive/python/`, and the finished Rust improvement loop moved to
   `docs/archive/rust/loop/`: both describe work that is not in `main`.
 
+## [3.1.0] - 2026-12-24
+
+Fork release based on upstream OpenVidia 3.0.3 (okiedokie404/openvidia_lan).
+
+### Added
+
+- LAN/Tailscale listener mode, remote-token dashboard flow, English/Traditional Chinese controls and the updated model dashboard.
+- Durable, deduplicated batch probe jobs with pause, resume, restart recovery and cancel; single checks can also be cancelled without recording evidence.
+- Stage/call progress, shared 2.5-second probe-call pacing, pool-aware deferral, evidence-only capability panel and live-traffic-only E2E throughput.
+- Opt-in session model pinning with x-openvidia-session, content-free traffic diagnostics (finish reason, reasoning tokens, tool calls, repetition ratios), /api/payload-preview and build identity in /api/status.
+
+### Changed
+
+- Super VL and the other native-effort models keep native reasoning_effort in Responses; Super VL preserves the hosted reasoning/sampling defaults and no longer inherits the generic nvidia thinking-off policy.
+- Slow first bytes are tracked as a soft latency streak instead of hard consecutive failures; repeated slow outcomes can still trip the rate circuit.
+- Traffic reliability excludes client disconnects, and E2E tokens/s uses completed requests with provider-reported usage.
+
+### Fixed
+
+- Forced zero-argument tool calls for Super VL are changed to tool_choice:auto per the NVIDIA NIM known-issue guidance.
+- Compaction token estimates no longer undercount CJK by a factor of four, and parallel tool-result boundaries remain paired.
+- Linux LAN quickstart clones the fork instead of upstream, and version metadata identifies this fork as 3.1.0.
+
 ## [3.0.3] - 2026-12-14
 
 ### Added

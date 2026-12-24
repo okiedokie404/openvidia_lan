@@ -5,11 +5,11 @@ import { DOCS, REPO } from '@/lib/nav'
 
 // The Pages workflow reads the binary version from rust/Cargo.toml at build
 // time, so the install snippet on the public page cannot drift from the release.
-const RELEASE = process.env.NEXT_PUBLIC_RELEASE || '3.0.3'
+const RELEASE = process.env.NEXT_PUBLIC_RELEASE || '3.1.0'
 const TARBALL = `openvidia-rs-${RELEASE}-x86_64-unknown-linux-gnu`
-const BASE = `https://github.com/autcir/openvidia/releases/download/v${RELEASE}`
+const BASE = `https://github.com/okiedokie404/openvidia_lan/releases/download/v${RELEASE}`
 
-const ONE_LINE = `curl -fsSL https://raw.githubusercontent.com/autcir/openvidia/main/scripts/get.sh | sh
+const ONE_LINE = `curl -fsSL https://raw.githubusercontent.com/okiedokie404/openvidia_lan/main/scripts/get.sh | sh
 openvidia-rs setup`
 
 const INSTALL = `curl -LO ${BASE}/${TARBALL}.tar.gz
@@ -20,8 +20,8 @@ cd ${TARBALL}
 ./install.sh --service
 openvidia-rs setup`
 
-const SOURCE = `git clone https://github.com/autcir/openvidia.git
-cd openvidia
+const SOURCE = `git clone https://github.com/okiedokie404/openvidia_lan.git
+cd openvidia_lan
 ./install.sh              # build the release binary and install it
 ./install.sh --service    # also enable and restart the user service`
 

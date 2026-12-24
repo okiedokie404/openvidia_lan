@@ -105,6 +105,9 @@ pub enum OpenedBody {
 pub struct ChatSender<'a> {
     pub client: &'a reqwest::Client,
     pub gate: &'a UpstreamGate,
+    /// Present only for model-prober callers; covers every real upstream
+    /// attempt including key rotation and 529 retries.
+    pub probe_pacer: Option<&'a crate::prober::ProbePacer>,
     pub method: reqwest::Method,
     pub url: String,
     pub body: Option<Bytes>,
@@ -118,6 +121,9 @@ impl Sender for ChatSender<'_> {
     type Resp = Opened;
 
     async fn send(&self, key: &str, _idx: usize, timeout: Duration) -> SendResult<Opened> {
+        if let Some(pacer) = self.probe_pacer {
+            let _slot = pacer.acquire().await;
+        }
         let _permit = self.gate.acquire().await;
         let Ok(auth) = HeaderValue::from_str(&format!("Bearer {key}")) else {
             return SendResult::Other("key is not a valid header value".into());

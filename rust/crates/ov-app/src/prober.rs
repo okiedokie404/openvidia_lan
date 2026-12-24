@@ -275,6 +275,7 @@ async fn wait_while_paused(st: &AppState) -> bool {
 #[derive(Debug)]
 pub struct ProbePacer {
     next_start: tokio::sync::Mutex<tokio::time::Instant>,
+    last_attempt_start: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Default for ProbePacer {
@@ -287,6 +288,7 @@ impl ProbePacer {
     pub fn new() -> Self {
         Self {
             next_start: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+            last_attempt_start: std::sync::Mutex::new(None),
         }
     }
 
@@ -299,7 +301,21 @@ impl ProbePacer {
         }
         let started = tokio::time::Instant::now();
         *next_start = started + PROBE_REQUEST_INTERVAL;
+        *self
+            .last_attempt_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started);
         started
+    }
+
+    /// Start of the latest real upstream probe attempt. TTFT is measured from
+    /// here so quota waiting and earlier failed rotations are not reported as
+    /// model latency.
+    pub(crate) fn last_attempt_start(&self) -> Option<tokio::time::Instant> {
+        *self
+            .last_attempt_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -339,10 +355,6 @@ impl Transport for AppTransport {
                 self.budget_blocked.store(true, Ordering::Relaxed);
                 return Err(NetError { timeout: false });
             }
-            // Pace before starting the request timeout: waiting for quota is
-            // not an upstream timeout. The live catalog and batch jobs share
-            // this gate through `AppState`.
-            let _started_at = self.st.probe_pacer.acquire().await;
             if self.track_status {
                 let cancelled = {
                     let s = self
@@ -356,13 +368,6 @@ impl Transport for AppTransport {
                     self.cancelled.store(true, Ordering::Relaxed);
                     return Err(NetError { timeout: false });
                 }
-            }
-            // Another key may have entered cooldown while this call waited for
-            // its pacing slot. Re-check before touching the upstream.
-            let readiness = pool_readiness(&self.st);
-            if readiness != PoolReadiness::Ready {
-                self.budget_blocked.store(true, Ordering::Relaxed);
-                return Err(NetError { timeout: false });
             }
             if self.track_status {
                 let mut s = self
@@ -408,8 +413,20 @@ impl Transport for AppTransport {
                         });
                     }
                 };
-                // `forward` returns once the first committed batch is read: that is the TTFT.
-                let ttft_ms = started.elapsed().as_secs_f64() * 1000.0;
+                // `forward` returns once the first committed batch is read.
+                // Measure from the successful real upstream attempt so quota
+                // pacing and earlier failed rotations are not model latency.
+                let ttft_ms = self
+                    .st
+                    .probe_pacer
+                    .last_attempt_start()
+                    .map(|attempt| {
+                        tokio::time::Instant::now()
+                            .duration_since(attempt)
+                            .as_secs_f64()
+                            * 1000.0
+                    })
+                    .unwrap_or_else(|| started.elapsed().as_secs_f64() * 1000.0);
                 let provider = f.provider.clone();
                 let mut body: Vec<u8> = Vec::new();
                 match f.opened.body {

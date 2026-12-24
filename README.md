@@ -2,9 +2,9 @@
 
 ![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow)
-![Stars](https://img.shields.io/github/stars/autcir/openvidia?style=social)
-![Last Commit](https://img.shields.io/github/last-commit/autcir/openvidia)
-[![Release](https://img.shields.io/github/v/release/autcir/openvidia)](https://github.com/autcir/openvidia/releases)
+![Stars](https://img.shields.io/github/stars/okiedokie404/openvidia_lan?style=social)
+![Last Commit](https://img.shields.io/github/last-commit/okiedokie404/openvidia_lan)
+![Fork version](https://img.shields.io/badge/version-3.1.0%20fork-blue)
 
 **Multi-key proxy for NVIDIA NIM with bounded failover and a browser dashboard.**
 
@@ -18,6 +18,18 @@ thinking and effort for the model that actually serves the request, routes clien
 aliases by content, normalizes provider payloads and serves its own dashboard. It
 works with OpenCode, Codex CLI, Claude Code, the Antigravity desktop app and any
 OpenAI-compatible client.
+
+> **Fork notice — `okiedokie404/openvidia_lan`, version 3.1.0**
+>
+> This checkout is a feature fork of upstream OpenVidia 3.0.3. It adds the LAN/Tailscale access mode, redesigned English/Traditional Chinese dashboard, durable paced and resumable model probes, Super VL/native reasoning corrections, forced zero-argument tool protection, slow-vs-hard model health, session pinning, content-free loop diagnostics, CJK-aware compaction estimates and effective payload preview. The release commands below that point at `autcir/openvidia` download upstream artifacts; until this fork publishes its own artifacts, build and install from this checkout (on Linux see the [LAN quickstart](docs/rust/LINUX-QUICKSTART-LAN.md)).
+>
+> **Fork documentation**
+>
+> - [Consolidated 3.1.0 implementation and handoff record](docs/rust/FORK-3.1.0-IMPLEMENTATION-RECORD.md) — complete timeline, all previous-model and takeover changes, API/state contracts, verification and remaining gaps.
+> - [Original LAN/WebUI handoff](docs/rust/LAN-AND-WEBUI-CHANGES.md) — detailed previous-model history, later expanded with takeover corrections.
+> - [Linux LAN installation and service guide](docs/rust/LINUX-QUICKSTART-LAN.md)
+> - [Smart routing, traffic diagnostics, session pinning and reasoning policy](docs/rust/SMART-ROUTING.md)
+> - [Changelog](CHANGELOG.md)
 
 `main` is the Rust implementation. There is no Python runtime and no PyO3 in
 the workspace. The last Python tree is archived on the `python` branch and the
@@ -89,8 +101,8 @@ release.
 ### From source
 
 ```bash
-git clone https://github.com/autcir/openvidia.git
-cd openvidia
+git clone https://github.com/okiedokie404/openvidia_lan.git
+cd openvidia_lan
 ./install.sh              # build the release binary and install it for this user
 ./install.sh --service    # also enable and restart the user service
 ```

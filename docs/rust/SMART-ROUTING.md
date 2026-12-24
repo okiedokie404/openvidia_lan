@@ -131,8 +131,10 @@ rows, plus `quality`, `quality_source`, `quality_when`, `seconds` and
 parsed: a missing file is normal and leaves the live traffic as the only
 evidence.
 
-TTFT is measured from the proxy receiving the request to the first non-comment
-SSE frame. For non-streaming responses it is not recorded. Chat streams ask the
+TTFT is measured from the proxy receiving the request to the first substantive
+streaming output: non-empty content, reasoning_content/reasoning, refusal, or a
+tool call/function_call delta. Role-only chunks, empty strings and empty tool
+arrays do not count. For non-streaming responses it is not recorded. Chat streams ask the
 upstream for the final `stream_options.include_usage` chunk when the client has
 not chosen, so completion tokens and E2E tokens/s cover streaming traffic too.
 Throughput uses provider-reported completion tokens on completed requests

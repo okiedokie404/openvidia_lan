@@ -142,9 +142,8 @@ pub fn forwarded_response(
                     if let Ok(frames) = s.splitter.push(&b) {
                         for frame in frames {
                             if let Some(data) = frame.data {
-                                s.observation.mark_ttft();
                                 if let Ok(value) = serde_json::from_str::<Value>(&data) {
-                                    s.observation.on_json(&value);
+                                    s.observation.on_stream_json(&value);
                                 }
                             }
                         }

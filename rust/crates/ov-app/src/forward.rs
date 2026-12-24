@@ -775,6 +775,8 @@ async fn rotate_once(
     let sender = ChatSender {
         client: &st.up.client,
         gate: &st.up.gate,
+        probe_pacer: (req.caller.as_deref() == Some("openvidia prober"))
+            .then_some(&st.probe_pacer),
         method: req.method.clone(),
         url: url.to_string(),
         body,

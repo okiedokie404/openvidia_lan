@@ -1020,7 +1020,6 @@ async fn read_json(
         },
         OpenedBody::Chat { first, .. } => first.unwrap_or_default(),
     };
-    observation.mark_ttft();
     match serde_json::from_slice(&bytes) {
         Ok(value) => {
             observation.on_json(&value);
@@ -1061,9 +1060,6 @@ async fn pump(
         };
         for f in frames {
             let Some(d) = f.data else { continue };
-            if let Some(observation) = observation.as_deref_mut() {
-                observation.mark_ttft();
-            }
             if d.trim() == "[DONE]" {
                 saw_done = true;
                 return true;
@@ -1071,7 +1067,7 @@ async fn pump(
             match serde_json::from_str::<Value>(&d) {
                 Ok(v) => {
                     if let Some(observation) = observation.as_deref_mut() {
-                        observation.on_json(&v);
+                        observation.on_stream_json(&v);
                     }
                     out.extend(on_data(&v));
                 }

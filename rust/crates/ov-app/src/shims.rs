@@ -244,14 +244,13 @@ async fn pump(
                 continue;
             }
             let Some(d) = f.data else { continue };
-            observation.mark_ttft();
             if d.trim() == "[DONE]" {
                 observation.complete();
                 return true;
             }
             match serde_json::from_str::<Value>(&d) {
                 Ok(v) => {
-                    observation.on_json(&v);
+                    observation.on_stream_json(&v);
                     out.extend(on_data(&v));
                 }
                 Err(_) => observation.fail(crate::traffic::Outcome::InvalidResponse, Some(502)),

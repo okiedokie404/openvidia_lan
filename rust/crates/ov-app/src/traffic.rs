@@ -413,6 +413,32 @@ fn repetition_ratio(text: &str) -> Option<f64> {
     (windows >= REPETITION_MIN_WINDOWS).then(|| repeated as f64 / windows as f64)
 }
 
+fn has_meaningful_output(value: &Value) -> bool {
+    let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    choices.iter().any(|choice| {
+        let Some(output) = choice.get("delta").or_else(|| choice.get("message")) else {
+            return false;
+        };
+        let text_started = ["content", "reasoning_content", "reasoning", "refusal"]
+            .iter()
+            .any(|key| match output.get(*key) {
+                Some(Value::String(s)) => !s.is_empty(),
+                Some(Value::Array(a)) => !a.is_empty(),
+                _ => false,
+            });
+        let tool_started = output
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+            || output
+                .get("function_call")
+                .is_some_and(|call| call.is_object() && !call.as_object().is_some_and(|o| o.is_empty()));
+        text_started || tool_started
+    })
+}
+
 /// One observation per client request. Dropping an unfinished body is evidence of a
 /// disconnected client, not a successful response.
 #[derive(Debug)]
@@ -548,6 +574,16 @@ impl Observation {
                 }
             }
         }
+    }
+
+    /// A streaming SSE frame. Role-only/empty deltas do not count as first
+    /// token; TTFT starts only when visible content, reasoning, refusal or a
+    /// tool call actually appears.
+    pub fn on_stream_json(&mut self, value: &Value) {
+        if self.ttft_s.is_none() && has_meaningful_output(value) {
+            self.mark_ttft();
+        }
+        self.on_json(value);
     }
 
     pub fn complete(&mut self) {
@@ -755,6 +791,33 @@ mod tests {
         assert_eq!(row["recent"]["length_finishes"], 1);
         assert_eq!(row["high_repetition_responses"], 1);
         assert!(row["max_visible_repeat_ratio"].as_f64().unwrap() > 0.8);
+    }
+
+    #[test]
+    fn streaming_ttft_ignores_role_only_and_empty_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(TrafficStore::load(dir.path()));
+        let mut observation = Observation::new(&store, "openvidia", Caller::default());
+        observation.served("vendor/model", None, false);
+        for empty in [
+            json!({"choices": [{"delta": {"role": "assistant", "content": ""}}]}),
+            json!({"choices": [{"delta": {"reasoning_content": "", "content": null}}]}),
+            json!({"choices": [{"delta": {"tool_calls": []}}]}),
+        ] {
+            observation.on_stream_json(&empty);
+            assert!(observation.ttft_s.is_none(), "empty delta counted: {empty}");
+        }
+        observation.on_stream_json(&json!({
+            "choices": [{"delta": {"reasoning_content": "first real reasoning token"}}]
+        }));
+        assert!(observation.ttft_s.is_some());
+
+        let mut tool = Observation::new(&store, "openvidia", Caller::default());
+        tool.served("vendor/model", None, false);
+        tool.on_stream_json(&json!({
+            "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": ""}}]}}]
+        }));
+        assert!(tool.ttft_s.is_some());
     }
 
     #[test]
