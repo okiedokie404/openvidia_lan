@@ -39,10 +39,20 @@
             <span class="hud-val" id="hKeyCount">0 keys</span>
           </div>
         </div>
-        <button class="theme-btn" id="themeToggle" type="button" title="Switch theme" aria-label="Switch theme"><span id="themeLabel">Dark</span></button>
+        <div class="header-actions">
+          <button class="theme-btn" id="langToggle" type="button" title="Switch language / 切換語言" aria-label="Switch language">中文</button>
+          <button class="theme-btn" id="themeToggle" type="button" title="Switch theme" aria-label="Switch theme"><span id="themeLabel">Dark</span></button>
+        </div>
       </header>
 
-      <div class="bento">
+      <nav class="view-tabs" id="viewTabs" role="tablist" aria-label="Dashboard sections">
+        <button class="view-tab active" data-view-tab="models" role="tab" aria-selected="true" data-i18n="tab_models">Models</button>
+        <button class="view-tab" data-view-tab="keys" role="tab" aria-selected="false" data-i18n="tab_keys">Keys</button>
+        <button class="view-tab" data-view-tab="monitor" role="tab" aria-selected="false" data-i18n="tab_monitor">Health &amp; Logs</button>
+        <button class="view-tab" data-view-tab="setup" role="tab" aria-selected="false" data-i18n="tab_setup">Connect / CLI</button>
+      </nav>
+
+      <div class="bento" data-active-view="models">
         <!-- ── STATUS (cell-status) ── -->
         <div class="bento-cell cell-status">
           <span class="indicator-dot" id="statusDot"><span class="pulse-dot running"></span></span>
@@ -92,22 +102,20 @@
         </div>
 
         <!-- ── MODELS (single list; ★ Starred = quick-pick shortlist) ── -->
-        <div class="bento-cell cell-models col-span-4 open" data-dropdown>
+        <div class="bento-cell cell-models col-span-4 open" data-dropdown data-view="models">
           <div class="bento-hd" data-toggle data-idx="01">
-            <span class="bento-ttl">Models</span>
+            <span class="bento-ttl" data-i18n="sec_models">Models</span>
             <span class="bento-badge" id="modelCount">0</span>
+            <button class="btn btn-xs" id="refreshModelsBtn" type="button" data-i18n="refresh_catalog">Refresh catalog</button>
+            <span class="help-tip" title="Choose a model here, then select openvidia/openvidia in your client. Check tools verifies streaming and tool results. ▶ checks availability only.">?</span>
             <span class="chevron">▸</span>
           </div>
           <div class="bento-body" data-body>
             <div class="bento-body-inner">
-              <p class="model-guidance">Choose a model here, then select <code>openvidia/openvidia</code> in OpenCode. Check tools verifies streaming and tool results. ▶ checks availability only; neither is a coding-quality benchmark.</p>
-              <button class="btn btn-xs" id="refreshModelsBtn" type="button">Refresh catalog</button>
-              <label class="scope-toggle" title="Answers the Antigravity model picker with the favorites only. Off means the full catalog, plus a real Google list when an account is signed in.">
-                <input type="checkbox" id="cloudScopeToggle" />
-                <span>Antigravity list: favorites only</span>
-              </label>
-              <div class="catalog-status" id="catalogStatus" role="status" aria-live="polite">Catalog not loaded</div>
-              <div class="catalog-status" id="catalogInfo">Tested tools requires fresh streaming and tool-result checks.</div>
+              <div class="models-meta-bar">
+                <span class="catalog-status" id="catalogStatus" role="status" aria-live="polite">Catalog not loaded</span>
+                <span class="catalog-status" id="catalogInfo">Tested tools requires fresh streaming and tool-result checks.</span>
+              </div>
               <div class="browser-filters" id="modelFilters"></div>
               <input type="text" class="browser-input" id="modelSearch" placeholder="Search models…" spellcheck="false" />
               <div class="browser-list" id="modelList"><div class="browser-empty">Loading…</div></div>
@@ -116,9 +124,9 @@
         </div>
 
         <!-- ── KEY MANAGEMENT (right after status/stats, full width, open by default) ── -->
-        <div class="bento-cell cell-keys col-span-4 open" data-dropdown>
+        <div class="bento-cell cell-keys col-span-4 open" data-dropdown data-view="keys">
           <div class="bento-hd" data-toggle data-idx="02">
-            <span class="bento-ttl">Keys</span>
+            <span class="bento-ttl" data-i18n="sec_keys">Keys</span>
             <span class="bento-badge" id="keyCount">0</span>
             <span class="chevron">▸</span>
           </div>
@@ -132,13 +140,13 @@
                   <button class="key-filter" data-filter="fresh">Fresh <span class="filter-count" id="fFresh">0</span></button>
                   <button class="key-filter" data-filter="idle">Idle <span class="filter-count" id="fIdle">0</span></button>
                 </div>
-                <button class="btn btn-sm btn-primary" id="addKeyBtn">+ Add Key</button>
+                <button class="btn btn-sm btn-primary" id="addKeyBtn" data-i18n="add_key">+ Add Key</button>
               </div>
               <div class="slide-form hidden" id="keyAddForm">
-                <input type="text" id="newKeyInput" spellcheck="false" placeholder="nvapi-…" autocomplete="off" />
+                <textarea id="newKeyInput" rows="3" spellcheck="false" placeholder="nvapi-… (paste one or multiple keys, one per line)" autocomplete="off"></textarea>
                 <div class="slide-form-actions">
-                  <button class="btn btn-sm btn-primary" id="confirmAddKeyBtn">Add</button>
-                  <button class="btn btn-sm" id="cancelAddKeyBtn">Cancel</button>
+                  <button class="btn btn-sm btn-primary" id="confirmAddKeyBtn" data-i18n="add_confirm">Add</button>
+                  <button class="btn btn-sm" id="cancelAddKeyBtn" data-i18n="cancel">Cancel</button>
                 </div>
               </div>
               <div class="empty-state hidden" id="keysEmpty">
@@ -151,9 +159,9 @@
         </div>
 
         <!-- ── MODEL HEALTH (real traffic, not a benchmark) ── -->
-        <div class="bento-cell cell-health col-span-2" data-dropdown>
+        <div class="bento-cell cell-health col-span-2 open" data-dropdown data-view="monitor">
           <div class="bento-hd" data-toggle data-idx="03">
-            <span class="bento-ttl">Model health</span>
+            <span class="bento-ttl" data-i18n="sec_health">Model health</span>
             <span class="bento-badge" id="healthCount">0</span>
             <span class="chevron">▸</span>
           </div>
@@ -167,16 +175,16 @@
         </div>
 
         <!-- ── ACTIVITY LOG (cell-log, col-span-2) ── -->
-        <div class="bento-cell cell-log col-span-2" data-dropdown>
+        <div class="bento-cell cell-log col-span-2 open" data-dropdown data-view="monitor">
           <div class="bento-hd" data-toggle data-idx="04">
-            <span class="bento-ttl"><span class="log-dot" id="logDot"></span>Activity</span>
+            <span class="bento-ttl"><span class="log-dot" id="logDot"></span><span data-i18n="sec_activity">Activity</span></span>
             <span class="bento-badge" id="logCount">0</span>
             <span class="chevron">▸</span>
           </div>
           <div class="bento-body" data-body>
             <div class="bento-body-inner">
               <div class="log-toolbar">
-                <button class="btn btn-sm" id="clearLogBtn">Clear</button>
+                <button class="btn btn-sm" id="clearLogBtn" data-i18n="clear">Clear</button>
               </div>
               <div class="log-box" id="logArea">
                 <div class="log-empty">Waiting for events…</div>
@@ -186,9 +194,9 @@
         </div>
 
         <!-- ── DAILY BENCH (quality on real tasks, not latency) ── -->
-        <div class="bento-cell cell-bench col-span-4" data-dropdown>
+        <div class="bento-cell cell-bench col-span-4 open" data-dropdown data-view="monitor">
           <div class="bento-hd" data-toggle data-idx="05">
-            <span class="bento-ttl">Daily bench</span>
+            <span class="bento-ttl" data-i18n="sec_bench">Daily bench</span>
             <span class="bento-badge" id="benchCount">0</span>
             <span class="chevron">▸</span>
           </div>
@@ -202,19 +210,34 @@
         </div>
 
         <!-- ── CLI SETUP (cell-cli, full width) ── -->
-        <div class="bento-cell cell-cli col-span-4" data-dropdown>
+        <div class="bento-cell cell-cli col-span-4 open" data-dropdown data-view="setup">
           <div class="bento-hd" data-toggle data-idx="06">
-            <span class="bento-ttl">CLI Setup</span>
+            <span class="bento-ttl" data-i18n="sec_cli">CLI Setup</span>
             <span class="chevron">▸</span>
           </div>
           <div class="bento-body" data-body>
             <div class="bento-body-inner">
+              <label class="scope-toggle" title="Answers the Antigravity model picker with the favorites only. Off means the full catalog, plus a real Google list when an account is signed in.">
+                <input type="checkbox" id="cloudScopeToggle" />
+                <span data-i18n="antigravity_scope">Antigravity list: favorites only</span>
+              </label>
               <div class="cli-tabs" id="cliTabs"></div>
               <div class="cli-setup" id="cliSetup"></div>
             </div>
           </div>
         </div>
       </div>
+    </div>
+
+    <div id="tokenModal" class="token-modal" hidden>
+      <form id="tokenForm" class="token-card">
+        <h2 class="token-title">Control Token Required</h2>
+        <p class="token-desc">Paste the contents of <code>~/.config/openvidia/control_token</code> (or <code>%APPDATA%\openvidia\control_token</code>) to manage this proxy.</p>
+        <input id="tokenInput" class="token-input" type="password" autocomplete="off" placeholder="Paste control token…" required />
+        <div class="token-actions">
+          <button type="submit" class="btn btn-primary">Connect</button>
+        </div>
+      </form>
     </div>
 
     <script type="module" src="main.js"></script>

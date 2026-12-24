@@ -53,11 +53,21 @@ fn serve(listener: TcpListener, app: Router, mut rx: watch::Receiver<bool>) -> J
 /// Bind `127.0.0.1:port` (error if it fails) and `[::1]:port` (skipped if it fails).
 /// With `port == 0` the OS picks one and IPv6 reuses it.
 pub async fn start(port: u16, app: Router) -> Result<ProxyServer, String> {
-    let v4 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    start_with_bind(port, false, app).await
+}
+
+/// Bind loopback only (`lan == false`) or all interfaces (`lan == true`, `0.0.0.0:port`).
+pub async fn start_with_bind(port: u16, lan: bool, app: Router) -> Result<ProxyServer, String> {
+    let (v4_ip, v6_ip, label) = if lan {
+        (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED, "LAN")
+    } else {
+        (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST, "IPv4 loopback")
+    };
+    let v4 = TcpListener::bind(SocketAddr::from((v4_ip, port)))
         .await
-        .map_err(|e| format!("proxy failed to bind :{port} (IPv4 loopback): {e}"))?;
+        .map_err(|e| format!("proxy failed to bind :{port} ({label}): {e}"))?;
     let actual = v4.local_addr().map_err(|e| e.to_string())?.port();
-    let v6 = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, actual)))
+    let v6 = TcpListener::bind(SocketAddr::from((v6_ip, actual)))
         .await
         .ok();
     let (tx, rx) = watch::channel(false);
@@ -144,5 +154,14 @@ mod tests {
         let busy = start(first.port, app).await;
         assert!(busy.is_err());
         first.shutdown(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn lan_bind_serves_and_shuts_down() {
+        let app = Router::new().route("/health", get(|| async { "ok" }));
+        let server = start_with_bind(0, true, app).await.unwrap();
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port));
+        assert!(get_health(v4).await.starts_with("HTTP/1.1 200"));
+        server.shutdown(Duration::from_secs(5)).await;
     }
 }

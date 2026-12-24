@@ -35,6 +35,27 @@ function readToken() {
 
 let controlToken = readToken()
 
+function promptControlToken() {
+  const modal = $('tokenModal')
+  if (!modal || !modal.hasAttribute('hidden')) return
+  modal.removeAttribute('hidden')
+  const input = $('tokenInput')
+  if (input) input.focus()
+}
+
+const tokenForm = $('tokenForm')
+if (tokenForm) {
+  tokenForm.addEventListener('submit', e => {
+    e.preventDefault()
+    const val = ($('tokenInput')?.value || '').trim()
+    if (!val) return
+    sessionStorage.setItem('openvidia-token', val)
+    controlToken = val
+    $('tokenModal')?.setAttribute('hidden', '')
+    location.reload()
+  })
+}
+
 /* ── API helper ──────────────────────────────── */
 function serverMessage(data, fallback) {
   const value = data?.detail || data?.error
@@ -49,7 +70,8 @@ async function api(method, path, body) {
   if (body) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body) }
   const r = await fetch(path, opts)
   if (r.status === 401) {
-    throw new Error('This dashboard has no control token. Reopen it from the OpenVidia app, or append ?token=<contents of ~/.config/openvidia/control_token>')
+    promptControlToken()
+    throw new Error('This dashboard has no control token. Enter the token from ~/.config/openvidia/control_token or reopen with ?token=.')
   }
   let data
   try { data = await r.json() } catch (_) { throw new Error(`HTTP ${r.status}: server returned an invalid response. Try again or check the service.`) }
@@ -103,6 +125,61 @@ function applyTheme(t) {
 }
 $('themeToggle').addEventListener('click', () => applyTheme(theme === 'dark' ? 'light' : 'dark'))
 applyTheme(theme)
+
+/* ── Language (EN / 中文) ────────────────────── */
+let lang = localStorage.getItem('openvidia-lang') || 'en'
+const I18N = {
+  en: {
+    tab_models: 'Models', tab_keys: 'Keys', tab_monitor: 'Health & Logs', tab_setup: 'Connect / CLI',
+    sec_models: 'Models', sec_keys: 'Keys', sec_health: 'Model health', sec_activity: 'Activity',
+    sec_bench: 'Daily bench', sec_cli: 'CLI Setup', refresh_catalog: 'Refresh catalog',
+    add_key: '+ Add Key', add_confirm: 'Add', cancel: 'Cancel', clear: 'Clear',
+    antigravity_scope: 'Antigravity list: favorites only',
+    search_placeholder: 'Search models…',
+  },
+  zh: {
+    tab_models: '模型選擇', tab_keys: 'Key 池管理', tab_monitor: '健康與日誌', tab_setup: '連線設定',
+    sec_models: '模型清單', sec_keys: 'API Keys', sec_health: '模型健康度', sec_activity: '即時活動日誌',
+    sec_bench: '每日品質基準', sec_cli: '客戶端連線設定', refresh_catalog: '重新整理目錄',
+    add_key: '+ 新增 Key', add_confirm: '匯入', cancel: '取消', clear: '清除',
+    antigravity_scope: 'Antigravity 清單：僅顯示最愛',
+    search_placeholder: '搜尋模型…',
+  },
+}
+
+function applyLang(l) {
+  lang = l === 'zh' ? 'zh' : 'en'
+  const dict = I18N[lang]
+  document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-Hant' : 'en')
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const k = el.getAttribute('data-i18n')
+    if (k && dict[k]) el.textContent = dict[k]
+  })
+  const search = $('modelSearch')
+  if (search) search.placeholder = dict.search_placeholder
+  const btn = $('langToggle')
+  if (btn) btn.textContent = lang === 'zh' ? 'EN' : '中文'
+  localStorage.setItem('openvidia-lang', lang)
+}
+const langBtn = $('langToggle')
+if (langBtn) langBtn.addEventListener('click', () => applyLang(lang === 'zh' ? 'en' : 'zh'))
+applyLang(lang)
+
+/* ── View tabs ───────────────────────────────── */
+function setViewTab(tab) {
+  const bento = document.querySelectorAll('.bento')[0]
+  if (bento) bento.setAttribute('data-active-view', tab)
+  document.querySelectorAll('[data-view-tab]').forEach(btn => {
+    const active = btn.getAttribute('data-view-tab') === tab
+    btn.classList.toggle('active', active)
+    btn.setAttribute('aria-selected', String(active))
+  })
+  sessionStorage.setItem('openvidia-view-tab', tab)
+}
+document.querySelectorAll('[data-view-tab]').forEach(btn => {
+  btn.addEventListener('click', () => setViewTab(btn.getAttribute('data-view-tab')))
+})
+setViewTab(sessionStorage.getItem('openvidia-view-tab') || 'models')
 
 /* ── Bento Dropdowns ────────────────────────── */
 document.querySelectorAll('[data-toggle]').forEach(hd => {
@@ -489,7 +566,7 @@ async function fetchModels() {
   }
   renderCatalogStatus()
 }
-$('refreshModelsBtn').addEventListener('click', fetchModels)
+$('refreshModelsBtn').addEventListener('click', e => { e.stopPropagation(); fetchModels() })
 // Refresh the catalog every 60s: NVIDIA removes/renames models without notice,
 // and the list has to follow along without a page reload.
 setInterval(fetchModels, 60000)
@@ -600,6 +677,27 @@ function renderModelList() {
       const client = document.createElement('span'); client.className = 'validation-badge passed'
       client.textContent = 'OpenCode client passed'; client.title = evidence.detail
       info.appendChild(client)
+    }
+    const h = m.health
+    if (h && (h.requests > 0 || h.circuit_open)) {
+      const hb = document.createElement('span')
+      if (h.circuit_open) {
+        hb.className = 'health-badge health-bad'
+        hb.textContent = 'circuit open'
+      } else {
+        hb.className = 'health-badge'
+        const ttft = Number.isFinite(h.p95_ttft_s) ? `${h.p95_ttft_s}s p95` : (Number.isFinite(h.median_ttft) ? `${h.median_ttft}s TTFT` : '')
+        const tps = Number.isFinite(h.tokens_per_s) ? `${h.tokens_per_s.toFixed(0)} tok/s` : ''
+        hb.textContent = [ttft, tps].filter(Boolean).join(' · ') || `${h.requests} req`
+      }
+      info.appendChild(hb)
+    }
+    const benchRow = benchByModel.get(m.id)
+    if (benchRow && Number.isFinite(benchRow.quality)) {
+      const bb = document.createElement('span')
+      bb.className = 'health-badge'
+      bb.textContent = `bench ${benchRow.quality.toFixed(2)}`
+      info.appendChild(bb)
     }
     item.appendChild(info)
     if (m.unavailable) {
@@ -778,24 +876,44 @@ document.querySelectorAll('.key-filter').forEach(btn => {
   })
 })
 
-/* ── Add key form ────────────────────────────── */
+/* ── Add key form (single or batch multi-line) ── */
 $('addKeyBtn').addEventListener('click', () => { $('keyAddForm').classList.remove('hidden'); $('newKeyInput').value = ''; $('newKeyInput').focus() })
 $('cancelAddKeyBtn').addEventListener('click', () => $('keyAddForm').classList.add('hidden'))
 $('confirmAddKeyBtn').addEventListener('click', async () => {
-  const v = $('newKeyInput').value.trim()
-  if (!v) return toast('Enter a key', 'warn')
+  const entries = $('newKeyInput').value.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean)
+  if (!entries.length) return toast('Enter a key', 'warn')
+  let added = 0
+  let lastError = ''
   try {
-    // The pool is server-side, so duplicate detection lives there too, and the
-    // page cannot compare a cleartext key against its masked list.
-    const d = await api('POST', '/api/keys/add', { key: v })
-    if (!d.ok) return toast(d.error || 'Add failed', 'warn')
-    keys = d.keys || []
-    $('keyAddForm').classList.add('hidden')
-    toast('Key added', 'ok')
-    renderKeys(await api('GET', '/api/keys/stats').catch(() => null))
+    for (const v of entries) {
+      try {
+        const d = await api('POST', '/api/keys/add', { key: v })
+        if (d.ok) {
+          keys = d.keys || []
+          added++
+        } else {
+          lastError = d.error || 'Add failed'
+        }
+      } catch (err) {
+        lastError = err.message
+      }
+    }
+    if (added > 0) {
+      $('keyAddForm').classList.add('hidden')
+      const failed = entries.length - added
+      toast(
+        entries.length === 1 ? 'Key added' : (failed ? `Added ${added} key(s), ${failed} failed` : `Added ${added} key(s)`),
+        failed ? 'warn' : 'ok'
+      )
+      renderKeys(await api('GET', '/api/keys/stats').catch(() => null))
+    } else {
+      toast(`Add failed: ${lastError || 'invalid key'}`, 'error')
+    }
   } catch (e) { toast(`Add failed: ${e.message}`, 'error') }
 })
-$('newKeyInput').addEventListener('keydown', e => { if (e.key === 'Enter') $('confirmAddKeyBtn').click() })
+$('newKeyInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('confirmAddKeyBtn').click()
+})
 
 /* ── Log ────────────────────────────────────── */
 $('clearLogBtn').addEventListener('click', () => { $('logArea').innerHTML = '<div class="log-empty">Cleared</div>'; _logEntries = 0; $('logCount').textContent = '0' })
@@ -822,17 +940,19 @@ function appendLog(level, msg, timestamp) {
 
 // EventSource cannot set request headers, which is the reason the middleware
 // accepts ?token= as well as the header.
-new EventSource(`/api/logs/stream?token=${encodeURIComponent(controlToken)}`).onmessage = e => {
-  try {
-    const { msg, timestamp } = JSON.parse(e.data)
-    if (typeof msg !== 'string') return
-    let level = 'info'
-    if (/cooldown|429|rate.limit|⏳/.test(msg)) level = 'cooldown'
-    else if (/error|Error|✗|failed/.test(msg)) level = 'error'
-    else if (/OK|✔|✓|revived/.test(msg)) level = 'ok'
-    appendLog(level, msg, timestamp)
-  } catch (_) {
-    // malformed log frame: skip silently
+if (controlToken) {
+  new EventSource(`/api/logs/stream?token=${encodeURIComponent(controlToken)}`).onmessage = e => {
+    try {
+      const { msg, timestamp } = JSON.parse(e.data)
+      if (typeof msg !== 'string') return
+      let level = 'info'
+      if (/cooldown|429|rate.limit|⏳/.test(msg)) level = 'cooldown'
+      else if (/error|Error|✗|failed/.test(msg)) level = 'error'
+      else if (/OK|✔|✓|revived/.test(msg)) level = 'ok'
+      appendLog(level, msg, timestamp)
+    } catch (_) {
+      // malformed log frame: skip silently
+    }
   }
 }
 
@@ -861,6 +981,7 @@ function renderCliTabs() {
 
 function renderUsage() {
   const m = activeModel || 'openvidia'
+  const baseOrigin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : 'http://localhost:1919'
   const examples = {
     opencode: {
       title: 'opencode',
@@ -870,7 +991,7 @@ function renderUsage() {
   "provider": {
     "openvidia": {
       "npm": "@ai-sdk/openai-compatible",
-      "options": { "apiKey": "ignored", "baseURL": "http://localhost:1919/v1" },
+      "options": { "apiKey": "ignored", "baseURL": "${baseOrigin}/v1" },
       "models": { "${m}": { "name": "OpenVidia", "tools": true } }
     }
   },
@@ -889,7 +1010,7 @@ model_provider = "openvidia"
 
 [model_providers.openvidia]
 name = "OpenVidia"
-base_url = "http://localhost:1919/v1"
+base_url = "${baseOrigin}/v1"
 env_key = "OPENVIDIA_API_KEY"
 wire_api = "responses"
 
@@ -909,7 +1030,7 @@ cost_output_tokens = 0` },
       steps: [
         { label: 'Run against the proxy (nothing is written)', code: `openvidia run claude` },
         { label: 'With arguments', code: `openvidia run claude -p "explain this file"` },
-        { label: 'Equivalent by hand: one shell, no config edits', code: `ANTHROPIC_BASE_URL=http://localhost:1919 \\
+        { label: 'Equivalent by hand: one shell, no config edits', code: `ANTHROPIC_BASE_URL=${baseOrigin} \\
   ANTHROPIC_API_KEY=ignored \\
   claude --model ${m}` },
       ],
@@ -923,7 +1044,7 @@ default = "${m}"
 
 [model.${m}]
 api_key = "ignored"
-base_url = "http://localhost:1919/v1"
+base_url = "${baseOrigin}/v1"
 api_backend = "chat_completions"
 context_window = 128000` },
         { label: 'Run', code: `grok -m ${m} "explain this codebase"` },
@@ -939,7 +1060,7 @@ default_model = "${m}"
 
 [providers.openvidia]
 type = "openai-compatible"
-base_url = "http://localhost:1919/v1"
+base_url = "${baseOrigin}/v1"
 auth = "none"
 default_model = "${m}"
 requires_api_key = false
@@ -1046,6 +1167,7 @@ async function pollHealth() {
       return { ...m, health: merged }
     })
     renderHealth(rows)
+    if (allModels.length) renderModelList()
   } catch (e) {
     const st = $('healthStatus')
     if (st) { st.className = 'catalog-status warn'; st.textContent = `Health unavailable: ${e.message}` }
@@ -1053,6 +1175,7 @@ async function pollHealth() {
 }
 
 /* ── Daily bench ───────────────────────────── */
+let benchByModel = new Map()
 function benchWhen(epochSeconds) {
   if (!Number.isFinite(epochSeconds)) return ''
   return new Date(epochSeconds * 1000).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
@@ -1071,6 +1194,7 @@ function renderBench(data) {
   const bench = (data && data.bench) || {}
   const ranking = (data && data.ranking) || {}
   const models = Array.isArray(data && data.models) ? data.models : []
+  benchByModel = new Map(models.map(row => [row.model, row]))
   $('benchCount').textContent = String(models.length)
   const status = $('benchStatus')
   const parts = []

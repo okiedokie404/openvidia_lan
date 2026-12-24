@@ -12,27 +12,43 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use ov_app::app::{DEFAULT_PORT, build};
+use ov_app::app::{DEFAULT_PORT, build_with_lan};
 use ov_app::{config, run, server, setup};
 
 const HELP: &str = "openvidia-rs: multi-key proxy for NVIDIA NIM (Rust)\n\n\
-USAGE:\n    openvidia-rs [--port N]              open the dashboard, start the server if needed\n    \
-openvidia-rs foreground [--port N]   run the server in the foreground\n    \
-openvidia-rs serve [--port N]        alias of foreground\n    \
-openvidia-rs setup                   configure opencode and Jcode (backs up first)\n    \
-openvidia-rs run <cli> [args...]     run a client against the proxy, writing nothing\n    \
-openvidia-rs --help | --version\n";
+USAGE:\n    openvidia-rs [--port N] [--lan]             open the dashboard, start the server if needed\n    \
+openvidia-rs foreground [--port N] [--lan]  run the server in the foreground\n    \
+openvidia-rs serve [--port N] [--lan]       alias of foreground\n    \
+openvidia-rs setup                          configure opencode and Jcode (backs up first)\n    \
+openvidia-rs run <cli> [args...]            run a client against the proxy, writing nothing\n    \
+openvidia-rs --help | --version\n\n\
+ENVIRONMENT:\n    OPENVIDIA_PORT    default port (1919)\n    \
+OPENVIDIA_LAN=1   bind 0.0.0.0 and allow LAN/Tailscale hosts in the dashboard\n";
 
 enum Exit {
     Stop,
     Restart,
 }
 
-fn parse_port(args: &[String]) -> Result<u16, String> {
+#[derive(Debug, PartialEq, Eq)]
+struct ServeOptions {
+    port: u16,
+    lan: bool,
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn parse_options(args: &[String]) -> Result<ServeOptions, String> {
     let mut port = std::env::var("OPENVIDIA_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(DEFAULT_PORT);
+    let mut lan = env_flag("OPENVIDIA_LAN");
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -40,13 +56,14 @@ fn parse_port(args: &[String]) -> Result<u16, String> {
                 let v = it.next().ok_or("--port needs a value")?;
                 port = v.parse().map_err(|_| format!("invalid port: {v}"))?;
             }
+            "--lan" => lan = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
     if port == 0 {
         return Err("the port must be between 1 and 65535".to_string());
     }
-    Ok(port)
+    Ok(ServeOptions { port, lan })
 }
 
 async fn proxy_is_serving(port: u16) -> bool {
@@ -182,7 +199,7 @@ fn acquire_instance_lock(dir: &Path) -> Result<std::fs::File, String> {
     }
 }
 
-async fn run_once(port: u16, open_dashboard: bool) -> Result<Exit, String> {
+async fn run_once(port: u16, open_dashboard: bool, lan: bool) -> Result<Exit, String> {
     let dir = config::config_dir();
     let _instance = acquire_instance_lock(&dir)?;
     let repaired = ov_config_core::harden_config_permissions(&dir);
@@ -198,15 +215,22 @@ async fn run_once(port: u16, open_dashboard: bool) -> Result<Exit, String> {
             dir.join("keys.json").display()
         ));
     }
-    let built = build(&dir, port, true)?;
+    let built = build_with_lan(&dir, port, true, lan)?;
     let keys = built.state.pool.key_count();
     built.state.owner_present.store(true, Ordering::Relaxed);
     ov_app::prober::spawn_live_catalog(built.state.clone());
-    let server = server::start(port, built.router).await?;
-    eprintln!(
-        "openvidia-rs listening on http://localhost:{} ({keys} keys)",
-        server.port
-    );
+    let server = server::start_with_bind(port, lan, built.router).await?;
+    if lan {
+        eprintln!(
+            "openvidia-rs listening on http://0.0.0.0:{} (LAN/Tailscale enabled, {keys} keys)",
+            server.port
+        );
+    } else {
+        eprintln!(
+            "openvidia-rs listening on http://localhost:{} ({keys} keys)",
+            server.port
+        );
+    }
     eprintln!("dashboard token: {}", built.token_path.display());
     if open_dashboard {
         let token = read_token(&built.token_path);
@@ -230,7 +254,8 @@ async fn run_once(port: u16, open_dashboard: bool) -> Result<Exit, String> {
     Ok(exit)
 }
 
-async fn launch(port: u16) -> Result<(), String> {
+async fn launch(opts: ServeOptions) -> Result<(), String> {
+    let port = opts.port;
     if proxy_is_serving(port).await {
         let dir = config::config_dir();
         let token = read_token(&config::control_token_path(&dir));
@@ -249,7 +274,7 @@ async fn launch(port: u16) -> Result<(), String> {
     );
     let mut open_dashboard = true;
     loop {
-        match run_once(port, open_dashboard).await? {
+        match run_once(port, open_dashboard, opts.lan).await? {
             Exit::Stop => return Ok(()),
             Exit::Restart => {
                 open_dashboard = false;
@@ -259,9 +284,9 @@ async fn launch(port: u16) -> Result<(), String> {
     }
 }
 
-async fn foreground(port: u16) -> Result<(), String> {
+async fn foreground(opts: ServeOptions) -> Result<(), String> {
     loop {
-        match run_once(port, false).await? {
+        match run_once(opts.port, false, opts.lan).await? {
             Exit::Stop => return Ok(()),
             Exit::Restart => eprintln!("restarting"),
         }
@@ -300,9 +325,9 @@ async fn main() {
             let dir = config::config_dir();
             std::process::exit(run::run_cmd(&args[1..], port, &dir));
         }
-        Some("foreground" | "serve") => match parse_port(&args[1..]) {
-            Ok(port) => {
-                if let Err(error) = foreground(port).await {
+        Some("foreground" | "serve") => match parse_options(&args[1..]) {
+            Ok(opts) => {
+                if let Err(error) = foreground(opts).await {
                     eprintln!("{error}");
                     std::process::exit(1);
                 }
@@ -322,9 +347,9 @@ async fn main() {
             eprintln!("✗ unknown command: {other}\n\n{HELP}");
             std::process::exit(2);
         }
-        _ => match parse_port(&args) {
-            Ok(port) => {
-                if let Err(error) = launch(port).await {
+        _ => match parse_options(&args) {
+            Ok(opts) => {
+                if let Err(error) = launch(opts).await {
                     eprintln!("{error}");
                     std::process::exit(1);
                 }
@@ -348,5 +373,17 @@ mod tests {
             "http://localhost:1919/?token=abc"
         );
         assert_eq!(dashboard_url(1919, None), "http://localhost:1919/");
+    }
+
+    #[test]
+    fn parse_options_accepts_port_and_lan_flag() {
+        let args = vec!["--port".into(), "2020".into(), "--lan".into()];
+        assert_eq!(
+            parse_options(&args).unwrap(),
+            ServeOptions {
+                port: 2020,
+                lan: true
+            }
+        );
     }
 }
