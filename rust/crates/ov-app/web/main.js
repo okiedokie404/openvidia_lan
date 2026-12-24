@@ -3,6 +3,9 @@ let keys = []
 let activeModel = ''
 let allModels = []
 let presets = []
+let proofsByModel = new Map()
+let selectedModels = new Set()
+let lastProbeStatus = null
 let _logEntries = 0
 let modelFilter = 'tested'
 let keyFilter = 'active'
@@ -136,6 +139,24 @@ const I18N = {
     add_key: '+ Add Key', add_confirm: 'Add', cancel: 'Cancel', clear: 'Clear',
     antigravity_scope: 'Antigravity list: favorites only',
     search_placeholder: 'Search models…',
+    catalog_info: 'Tested tools requires fresh streaming and tool-result checks.',
+    models_help: 'Choose a model here, then select openvidia/openvidia in your client. Check tools verifies streaming, tool calls, context, output, vision, and speed.',
+    select_all: 'Select all', check_selected: 'Check selected', check_all: 'Check all (slow)',
+    auto_probe: 'Auto-check every 6h (00/06/12/18)',
+    auto_probe_tip: 'Runs a slow one-by-one check across all catalog models at 00:00, 06:00, 12:00, and 18:00 local time without exceeding the 28 RPM limit.',
+    rank_speed_title: 'Response Performance Ranking',
+    rank_speed_desc: 'Ordered by measured TTFT, tok/s, and reliability.',
+    rank_cap_title: 'Overall Capability Ranking',
+    rank_cap_desc: 'Ordered by tool support, Daily bench quality, context, and stability.',
+    check_tools: 'Check tools',
+    check_tools_tip: 'Run streaming, tool-call, context, output, vision, and speed checks; uses provider quota.',
+    rank_empty_speed: 'No speed measurements yet. Run Check tools on a model or send traffic.',
+    rank_empty_cap: 'No models loaded yet.',
+    quality_unmeasured: 'quality not measured',
+    explain_down: 'Circuit open or failing recently — switch to another model for now.',
+    explain_fast: 'Fast first token and steady speed — great for interactive coding & chat.',
+    explain_slow: 'Slow first token (thinking or queue) — better for deep reasoning tasks.',
+    explain_steady: 'Verified tools & streaming — steady everyday performance.',
   },
   zh: {
     tab_models: '模型選擇', tab_keys: 'Key 池管理', tab_monitor: '健康與日誌', tab_setup: '連線設定',
@@ -144,7 +165,29 @@ const I18N = {
     add_key: '+ 新增 Key', add_confirm: '匯入', cancel: '取消', clear: '清除',
     antigravity_scope: 'Antigravity 清單：僅顯示最愛',
     search_placeholder: '搜尋模型…',
+    catalog_info: '「已測工具」需要近期通過串流與工具呼叫完整驗證。',
+    models_help: '在此選擇模型後，於客戶端選用 openvidia/openvidia。檢查工具會實測串流、工具呼叫、上下文上限、最大輸出、讀圖與速度。',
+    select_all: '全選目前清單', check_selected: '批次測試已選', check_all: '全模型慢速輪詢',
+    auto_probe: '每 6 小時自動檢測 (00/06/12/18)',
+    auto_probe_tip: '於當地時間 00:00、06:00、12:00、18:00 逐一慢速輪詢所有模型，遵守 28 RPM 上限不打爆額度。',
+    rank_speed_title: '目前響應表現排序',
+    rank_speed_desc: '依實測 TTFT（首字延遲）、tok/s（生成速度）與穩定度排序。',
+    rank_cap_title: '綜合能力排序',
+    rank_cap_desc: '依工具支援、每日品質基準（Bench）、上下文容量與穩定度綜合排序。',
+    check_tools: '檢查工具',
+    check_tools_tip: '實測串流、工具呼叫、上下文、最大輸出、讀圖與速度（會消耗少許 API 額度）。',
+    rank_empty_speed: '尚無速度實測數據，請先執行「檢查工具」或送出幾次請求。',
+    rank_empty_cap: '尚未載入模型清單。',
+    quality_unmeasured: '未測品質',
+    explain_down: '目前熔斷中或連續失敗，建議暫時改用其他模型。',
+    explain_fast: '首字快且生成流暢，適合日常寫程式與即時對話。',
+    explain_slow: '首字等待較久（深度思考或排隊中），適合複雜推理任務。',
+    explain_steady: '已通過工具與串流驗證，表現穩定。',
   },
+}
+
+function t(key) {
+  return (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key
 }
 
 function applyLang(l) {
@@ -155,11 +198,20 @@ function applyLang(l) {
     const k = el.getAttribute('data-i18n')
     if (k && dict[k]) el.textContent = dict[k]
   })
+  document.querySelectorAll('[data-i18n-title]').forEach(el => {
+    const k = el.getAttribute('data-i18n-title')
+    if (k && dict[k]) el.title = dict[k]
+  })
   const search = $('modelSearch')
   if (search) search.placeholder = dict.search_placeholder
   const btn = $('langToggle')
   if (btn) btn.textContent = lang === 'zh' ? 'EN' : '中文'
   localStorage.setItem('openvidia-lang', lang)
+  if (typeof allModels !== 'undefined' && allModels.length) {
+    renderModelList()
+    renderRankings()
+  }
+  if (typeof renderProbeStatus === 'function' && lastProbeStatus) renderProbeStatus(lastProbeStatus)
 }
 const langBtn = $('langToggle')
 if (langBtn) langBtn.addEventListener('click', () => applyLang(lang === 'zh' ? 'en' : 'zh'))
@@ -603,6 +655,22 @@ async function validateModel(id, button) {
   }
 }
 
+function explainModel(m, proof, bench) {
+  const h = m.health
+  if (h && (h.circuit_open || h.consecutive_failures > 0)) return t('explain_down')
+  const ttftS = proof && Number.isFinite(proof.ttft_ms) ? proof.ttft_ms / 1000 : (h && Number.isFinite(h.p95_ttft_s) ? h.p95_ttft_s : (h && Number.isFinite(h.median_ttft) ? h.median_ttft : null))
+  const tps = proof && Number.isFinite(proof.tokens_per_s) ? proof.tokens_per_s : (h && Number.isFinite(h.tokens_per_s) ? h.tokens_per_s : null)
+  if (ttftS !== null && ttftS > 8) return t('explain_slow')
+  if (ttftS !== null && ttftS <= 2.5 && (tps === null || tps >= 30)) return t('explain_fast')
+  if (proof || (bench && Number.isFinite(bench.quality))) return t('explain_steady')
+  return ''
+}
+
+function formatTokens(n) {
+  if (!Number.isFinite(n) || n <= 0) return ''
+  return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n)
+}
+
 function renderModelList() {
   const f = getFilteredModels()
   $('modelCount').textContent = `${f.length} / ${allModels.length}`
@@ -615,6 +683,7 @@ function renderModelList() {
       ? 'No starred models: tap ☆ on any model in All'
       : 'No models found'
     $('modelList').innerHTML = `<div class="browser-empty">${hint}</div>`
+    renderRankings()
     return
   }
   $('modelList').innerHTML = ''
@@ -693,11 +762,33 @@ function renderModelList() {
       info.appendChild(hb)
     }
     const benchRow = benchByModel.get(m.id)
+    const proof = proofsByModel.get(m.id)
+    if (proof) {
+      const bits = []
+      if (Number.isFinite(proof.ttft_ms)) bits.push(`TTFT ${(proof.ttft_ms / 1000).toFixed(2)}s`)
+      if (Number.isFinite(proof.tokens_per_s)) bits.push(`${proof.tokens_per_s.toFixed(0)} tok/s`)
+      if (Number.isFinite(proof.context_tokens)) bits.push(`ctx ${formatTokens(proof.context_tokens)}`)
+      if (Number.isFinite(proof.max_output_tokens)) bits.push(`out ${formatTokens(proof.max_output_tokens)}`)
+      if (proof.vision === true) bits.push('Vision')
+      if (bits.length) {
+        const pb = document.createElement('span')
+        pb.className = 'health-badge'
+        pb.textContent = bits.join(' · ')
+        info.appendChild(pb)
+      }
+    }
     if (benchRow && Number.isFinite(benchRow.quality)) {
       const bb = document.createElement('span')
       bb.className = 'health-badge'
       bb.textContent = `bench ${benchRow.quality.toFixed(2)}`
       info.appendChild(bb)
+    }
+    const note = explainModel(m, proof, benchRow)
+    if (note) {
+      const ex = document.createElement('span')
+      ex.className = 'model-explain'
+      ex.textContent = note
+      info.appendChild(ex)
     }
     item.appendChild(info)
     if (m.unavailable) {
@@ -727,12 +818,8 @@ function renderModelList() {
       item.appendChild(fb)
     }
     const acts = document.createElement('div'); acts.className = 'browser-acts'
-    const test = document.createElement('button'); test.className = 'browser-test'; test.textContent = '▶'; test.title = 'Check availability only: this does not certify tools or OpenCode compatibility'
-    test.disabled = Boolean(m.unavailable)
-    test.onclick = e => { e.stopPropagation(); testModel(m.id, test) }
-    acts.appendChild(test)
-    const validate = document.createElement('button'); validate.className = 'browser-validate'; validate.textContent = 'Check tools'
-    validate.title = 'Run streaming, tool-call and tool-result checks; this uses provider quota and does not benchmark coding quality'
+    const validate = document.createElement('button'); validate.className = 'browser-validate'; validate.textContent = t('check_tools')
+    validate.title = t('check_tools_tip')
     validate.disabled = Boolean(m.unavailable)
     validate.onclick = e => { e.stopPropagation(); validateModel(m.id, validate) }
     acts.appendChild(validate)
@@ -748,9 +835,23 @@ function renderModelList() {
     }
     acts.appendChild(star)
     item.appendChild(acts)
+    if (!m.unavailable) {
+      const chk = document.createElement('input')
+      chk.type = 'checkbox'
+      chk.className = 'model-chk'
+      chk.checked = selectedModels.has(m.id)
+      chk.setAttribute('aria-label', `Select ${m.id}`)
+      chk.onclick = e => {
+        e.stopPropagation()
+        if (chk.checked) selectedModels.add(m.id)
+        else selectedModels.delete(m.id)
+      }
+      item.appendChild(chk)
+    }
     if (!m.unavailable) item.onclick = () => setModel(m.id)
     $('modelList').appendChild(item)
   })
+  renderRankings()
 }
 $('modelSearch').addEventListener('input', renderModelList)
 
@@ -1242,6 +1343,182 @@ async function pollBench() {
   }
 }
 
+async function pollProofs() {
+  try {
+    const res = await api('GET', '/api/model-proofs')
+    const map = res && res.proofs && typeof res.proofs === 'object' ? res.proofs : {}
+    proofsByModel = new Map(Object.entries(map))
+    if (allModels.length) renderModelList()
+  } catch (_) {}
+}
+
+function renderProbeStatus(st) {
+  lastProbeStatus = st
+  const bar = $('probeProgressBar')
+  const autoChk = $('autoProbeToggle')
+  const nextEl = $('autoProbeNext')
+  if (autoChk) autoChk.checked = Boolean(st && st.auto_enabled)
+  if (nextEl) {
+    if (st && st.auto_enabled && Number.isFinite(st.next_run_epoch_s)) {
+      const when = new Date(st.next_run_epoch_s * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      nextEl.textContent = lang === 'zh' ? `下次自動檢測：${when}` : `Next auto: ${when}`
+    } else {
+      nextEl.textContent = ''
+    }
+  }
+  if (!bar) return
+  if (!st || !st.running) {
+    bar.classList.add('hidden')
+    bar.textContent = ''
+    return
+  }
+  bar.classList.remove('hidden')
+  const cur = st.current_model || '…'
+  const stepText = st.current_step === 'pacing'
+    ? (lang === 'zh' ? '間隔冷卻中（遵守 28 RPM）' : 'pacing cooldown (28 RPM cap)')
+    : (lang === 'zh' ? '正在執行 7 項探針（串流 / 工具 / 上下文 / 速度）' : 'running 7 probes (stream / tools / ctx / speed)')
+  bar.textContent = lang === 'zh'
+    ? `進度 ${st.completed}/${st.total}（成功 ${st.passed} · 失敗 ${st.failed}）— ${cur}：${stepText}`
+    : `Progress ${st.completed}/${st.total} (${st.passed} passed · ${st.failed} failed) — ${cur}: ${stepText}`
+}
+
+let _wasProbing = false
+async function pollProbeStatus() {
+  try {
+    const res = await api('GET', '/api/probe/status')
+    if (!res || !res.status) return
+    renderProbeStatus(res.status)
+    if (_wasProbing && !res.status.running) {
+      await Promise.all([fetchModels(), pollProofs(), pollHealth()])
+    }
+    _wasProbing = Boolean(res.status.running)
+  } catch (_) {}
+}
+
+function renderRankings() {
+  const speedBox = $('rankSpeedList')
+  const capBox = $('rankCapList')
+  if (!speedBox || !capBox) return
+  const models = allModels.filter(m => m.id !== 'openvidia' && !m.unavailable)
+  if (!models.length) {
+    speedBox.innerHTML = `<div class="browser-empty">${t('rank_empty_speed')}</div>`
+    capBox.innerHTML = `<div class="browser-empty">${t('rank_empty_cap')}</div>`
+    return
+  }
+
+  const speedRows = models.map(m => {
+    const p = proofsByModel.get(m.id)
+    const h = m.health || {}
+    const ttft = p && Number.isFinite(p.ttft_ms) ? p.ttft_ms / 1000
+      : (Number.isFinite(h.p95_ttft_s) ? h.p95_ttft_s : (Number.isFinite(h.median_ttft) ? h.median_ttft : null))
+    const tps = p && Number.isFinite(p.tokens_per_s) ? p.tokens_per_s
+      : (Number.isFinite(h.tokens_per_s) ? h.tokens_per_s : null)
+    const down = Boolean(h.circuit_open || h.consecutive_failures > 0)
+    return { m, ttft, tps, down, p }
+  }).filter(r => r.ttft !== null || r.tps !== null || r.down)
+    .sort((a, b) => Number(a.down) - Number(b.down)
+      || ((a.ttft ?? 999) - (b.ttft ?? 999))
+      || ((b.tps ?? 0) - (a.tps ?? 0)))
+
+  speedBox.innerHTML = speedRows.length ? '' : `<div class="browser-empty">${t('rank_empty_speed')}</div>`
+  speedRows.slice(0, 20).forEach((r, idx) => {
+    const el = document.createElement('div'); el.className = 'rank-item'
+    const top = document.createElement('div'); top.className = 'rank-item-top'
+    const left = document.createElement('span'); left.textContent = `#${idx + 1} ${r.m.id}`
+    const right = document.createElement('span')
+    right.textContent = r.down ? (lang === 'zh' ? '熔斷/異常' : 'down') : [
+      r.ttft !== null ? `${r.ttft.toFixed(2)}s TTFT` : '',
+      r.tps !== null ? `${r.tps.toFixed(0)} tok/s` : '',
+    ].filter(Boolean).join(' · ')
+    top.appendChild(left); top.appendChild(right)
+    const meta = document.createElement('div'); meta.className = 'rank-item-meta'
+    meta.textContent = explainModel(r.m, r.p, benchByModel.get(r.m.id))
+    el.appendChild(top); el.appendChild(meta)
+    el.onclick = () => setModel(r.m.id)
+    speedBox.appendChild(el)
+  })
+
+  const capRows = models.map(m => {
+    const p = proofsByModel.get(m.id)
+    const b = benchByModel.get(m.id)
+    const ev = validationState(m)
+    const down = Boolean(m.health && (m.health.circuit_open || m.health.consecutive_failures > 0))
+    const q = b && Number.isFinite(b.quality) ? b.quality : null
+    const ctx = p && Number.isFinite(p.context_tokens) ? p.context_tokens : 0
+    const score = (ev.eligible ? 100 : 0) + (q !== null ? q * 50 : 0) + (ctx > 0 ? Math.log10(ctx) * 3 : 0) + (p && p.vision ? 5 : 0) - (down ? 120 : 0)
+    return { m, p, b, ev, q, down, score }
+  }).sort((a, b) => b.score - a.score || a.m.id.localeCompare(b.m.id))
+
+  capBox.innerHTML = ''
+  capRows.slice(0, 20).forEach((r, idx) => {
+    const el = document.createElement('div'); el.className = 'rank-item'
+    const top = document.createElement('div'); top.className = 'rank-item-top'
+    const left = document.createElement('span'); left.textContent = `#${idx + 1} ${r.m.id}`
+    const right = document.createElement('span')
+    right.textContent = r.q !== null ? `bench ${r.q.toFixed(2)}` : t('quality_unmeasured')
+    top.appendChild(left); top.appendChild(right)
+    const meta = document.createElement('div'); meta.className = 'rank-item-meta'
+    const parts = [r.ev.eligible ? (lang === 'zh' ? '工具通過' : 'tools ok') : r.ev.label]
+    if (r.p && Number.isFinite(r.p.context_tokens)) parts.push(`ctx ${formatTokens(r.p.context_tokens)}`)
+    if (r.p && r.p.vision) parts.push('Vision')
+    if (r.down) parts.push(lang === 'zh' ? '不穩' : 'unstable')
+    meta.textContent = parts.join(' · ')
+    el.appendChild(top); el.appendChild(meta)
+    el.onclick = () => setModel(r.m.id)
+    capBox.appendChild(el)
+  })
+}
+
+const selAllEl = $('selectAllModels')
+if (selAllEl) {
+  selAllEl.addEventListener('change', () => {
+    const list = getFilteredModels().filter(m => !m.unavailable)
+    if (selAllEl.checked) list.forEach(m => selectedModels.add(m.id))
+    else list.forEach(m => selectedModels.delete(m.id))
+    renderModelList()
+  })
+}
+const batchBtn = $('batchCheckBtn')
+if (batchBtn) {
+  batchBtn.addEventListener('click', async () => {
+    const ids = [...selectedModels]
+    if (!ids.length) return toast(lang === 'zh' ? '請先勾選至少一個模型' : 'Select at least one model first', 'warn')
+    try {
+      const r = await api('POST', '/api/probe/batch', { models: ids })
+      toast(lang === 'zh' ? `已排入 ${r.queued} 個模型慢速檢測` : `Queued ${r.queued} model(s) for slow probing`, 'ok')
+      await pollProbeStatus()
+    } catch (e) { toast(e.message, 'error') }
+  })
+}
+const batchAllBtn = $('batchAllBtn')
+if (batchAllBtn) {
+  batchAllBtn.addEventListener('click', async () => {
+    try {
+      const r = await api('POST', '/api/probe/batch', {})
+      toast(lang === 'zh' ? `已排入全部 ${r.queued} 個模型慢速輪詢` : `Queued all ${r.queued} model(s) for slow polling`, 'ok')
+      await pollProbeStatus()
+    } catch (e) { toast(e.message, 'error') }
+  })
+}
+const autoToggle = $('autoProbeToggle')
+if (autoToggle) {
+  autoToggle.addEventListener('change', async () => {
+    try {
+      const r = await api('POST', '/api/probe/auto', {
+        enabled: autoToggle.checked,
+        tz_offset_min: -new Date().getTimezoneOffset(),
+      })
+      if (r && r.status) renderProbeStatus(r.status)
+      toast(autoToggle.checked
+        ? (lang === 'zh' ? '已開啟每 6 小時自動慢速輪詢 (00/06/12/18)' : '6h auto-probe enabled (00/06/12/18)')
+        : (lang === 'zh' ? '已關閉定時自動檢測' : '6h auto-probe disabled'), 'ok')
+    } catch (e) {
+      autoToggle.checked = !autoToggle.checked
+      toast(e.message, 'error')
+    }
+  })
+}
+
 /* ── Init ───────────────────────────────────── */
 ;(async () => {
   try {
@@ -1264,7 +1541,10 @@ async function pollBench() {
   renderUsage()
   await pollHealth()
   await pollBench()
+  await pollProofs()
+  await pollProbeStatus()
   setInterval(pollKeyStats, 2000)
   setInterval(pollHealth, 5000)
   setInterval(pollBench, 60000)
+  setInterval(pollProbeStatus, 3000)
 })()

@@ -107,18 +107,44 @@
             <span class="bento-ttl" data-i18n="sec_models">Models</span>
             <span class="bento-badge" id="modelCount">0</span>
             <button class="btn btn-xs" id="refreshModelsBtn" type="button" data-i18n="refresh_catalog">Refresh catalog</button>
-            <span class="help-tip" title="Choose a model here, then select openvidia/openvidia in your client. Check tools verifies streaming and tool results. ▶ checks availability only.">?</span>
+            <span class="help-tip" id="modelsHelpTip" data-i18n-title="models_help" title="Choose a model here, then select openvidia/openvidia in your client. Check tools verifies streaming, tool calls, context, output, vision, and speed.">?</span>
             <span class="chevron">▸</span>
           </div>
           <div class="bento-body" data-body>
             <div class="bento-body-inner">
               <div class="models-meta-bar">
                 <span class="catalog-status" id="catalogStatus" role="status" aria-live="polite">Catalog not loaded</span>
-                <span class="catalog-status" id="catalogInfo">Tested tools requires fresh streaming and tool-result checks.</span>
+                <span class="catalog-status" id="catalogInfo" data-i18n="catalog_info">Tested tools requires fresh streaming and tool-result checks.</span>
               </div>
+              <div class="probe-toolbar" id="probeToolbar">
+                <label class="probe-select-all">
+                  <input type="checkbox" id="selectAllModels" />
+                  <span data-i18n="select_all">Select all</span>
+                </label>
+                <button class="btn btn-xs btn-primary" id="batchCheckBtn" type="button" data-i18n="check_selected">Check selected</button>
+                <button class="btn btn-xs" id="batchAllBtn" type="button" data-i18n="check_all">Check all (slow)</button>
+                <label class="scope-toggle probe-auto-toggle" data-i18n-title="auto_probe_tip" title="Runs a slow one-by-one check across all catalog models at 00:00, 06:00, 12:00, and 18:00 local time without exceeding the 28 RPM limit.">
+                  <input type="checkbox" id="autoProbeToggle" />
+                  <span data-i18n="auto_probe">Auto-check every 6h (00/06/12/18)</span>
+                </label>
+                <span class="catalog-status" id="autoProbeNext"></span>
+              </div>
+              <div class="probe-progress hidden" id="probeProgressBar" role="status" aria-live="polite"></div>
               <div class="browser-filters" id="modelFilters"></div>
               <input type="text" class="browser-input" id="modelSearch" placeholder="Search models…" spellcheck="false" />
               <div class="browser-list" id="modelList"><div class="browser-empty">Loading…</div></div>
+              <div class="rankings-grid" id="modelRankings">
+                <div class="rank-col">
+                  <h4 class="rank-title" data-i18n="rank_speed_title">Response Performance Ranking</h4>
+                  <p class="rank-sub" data-i18n="rank_speed_desc">Ordered by measured TTFT, tok/s, and reliability.</p>
+                  <div class="rank-list" id="rankSpeedList"></div>
+                </div>
+                <div class="rank-col">
+                  <h4 class="rank-title" data-i18n="rank_cap_title">Overall Capability Ranking</h4>
+                  <p class="rank-sub" data-i18n="rank_cap_desc">Ordered by tool support, Daily bench quality, context, and stability.</p>
+                  <div class="rank-list" id="rankCapList"></div>
+                </div>
+              </div>
             </div>
           </div>
         </div>

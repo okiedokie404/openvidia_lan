@@ -60,6 +60,8 @@ pub struct AppState {
     pub catalog: Arc<crate::catalog::BuildCatalog>,
     /// One tool check at a time (`/api/validate-model`).
     pub probe_lock: tokio::sync::Mutex<()>,
+    /// Live progress and 6-hour schedule state for batch/auto model probing.
+    pub probe_status: Mutex<crate::prober::ProbeStatus>,
     /// Summarising compaction: rolling cache and background jobs.
     pub compactor: crate::compact::Compactor,
     pub restart_requested: AtomicBool,

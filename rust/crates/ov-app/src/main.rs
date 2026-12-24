@@ -219,6 +219,7 @@ async fn run_once(port: u16, open_dashboard: bool, lan: bool) -> Result<Exit, St
     let keys = built.state.pool.key_count();
     built.state.owner_present.store(true, Ordering::Relaxed);
     ov_app::prober::spawn_live_catalog(built.state.clone());
+    ov_app::prober::spawn_auto_prober(built.state.clone());
     let server = server::start_with_bind(port, lan, built.router).await?;
     if lan {
         eprintln!(

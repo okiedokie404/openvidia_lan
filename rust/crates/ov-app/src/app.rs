@@ -131,6 +131,7 @@ fn build_with_catalog_and_lan(
         live: Mutex::new(ov_probe::live::LiveCatalog::new()),
         catalog: Arc::new(catalog),
         probe_lock: tokio::sync::Mutex::new(()),
+        probe_status: Mutex::new(crate::prober::ProbeStatus::load(dir)),
         compactor: crate::compact::Compactor::default(),
         restart_requested: AtomicBool::new(false),
         owner_present: AtomicBool::new(false),

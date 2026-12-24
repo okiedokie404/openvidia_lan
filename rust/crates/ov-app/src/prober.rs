@@ -28,6 +28,70 @@ pub const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(45);
 pub const PROBE_CALL_TIMEOUT: Duration = Duration::from_secs(90);
 /// The whole tool check (`proxy_app.py`: `probe(local, model, 60)`).
 pub const VALIDATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Slow-polling pause between models so batch/scheduled probes stay well below 28 RPM.
+pub const PROBE_PACE_DELAY: Duration = Duration::from_secs(4);
+const AUTO_PROBE_FILE: &str = "auto_probe.json";
+const AUTO_SLOT_SECS: i64 = 6 * 3600;
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct AutoProbeConfig {
+    enabled: bool,
+    tz_offset_secs: i64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct ProbeStatus {
+    pub running: bool,
+    pub source: String,
+    pub total: usize,
+    pub completed: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub current_model: Option<String>,
+    pub current_step: String,
+    pub last_error: Option<String>,
+    pub auto_enabled: bool,
+    pub tz_offset_secs: i64,
+    pub last_run_epoch_s: Option<u64>,
+    pub next_run_epoch_s: Option<u64>,
+}
+
+/// Next local 6-hour wall-clock slot (`00:00`, `06:00`, `12:00`, `18:00`) as UTC epoch seconds.
+pub fn next_slot_epoch_s(now_epoch_s: u64, tz_offset_secs: i64) -> u64 {
+    let local_now = now_epoch_s as i64 + tz_offset_secs;
+    let next_local = (local_now.div_euclid(AUTO_SLOT_SECS) + 1) * AUTO_SLOT_SECS;
+    (next_local - tz_offset_secs).max(now_epoch_s as i64 + 1) as u64
+}
+
+impl ProbeStatus {
+    pub fn load(config_dir: &std::path::Path) -> Self {
+        let cfg = std::fs::read_to_string(config_dir.join(AUTO_PROBE_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str::<AutoProbeConfig>(&s).ok())
+            .unwrap_or_default();
+        let now = clock::now() as u64;
+        Self {
+            source: "idle".to_string(),
+            current_step: "idle".to_string(),
+            auto_enabled: cfg.enabled,
+            tz_offset_secs: cfg.tz_offset_secs,
+            next_run_epoch_s: cfg
+                .enabled
+                .then(|| next_slot_epoch_s(now, cfg.tz_offset_secs)),
+            ..Self::default()
+        }
+    }
+
+    fn save_config(&self, config_dir: &std::path::Path) {
+        let cfg = AutoProbeConfig {
+            enabled: self.auto_enabled,
+            tz_offset_secs: self.tz_offset_secs,
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&cfg) {
+            let _ = ov_config_core::atomic_write(&config_dir.join(AUTO_PROBE_FILE), text.as_bytes());
+        }
+    }
+}
 
 pub struct AppTransport {
     pub st: Arc<AppState>,
@@ -248,6 +312,26 @@ pub async fn test_model(State(st): State<Arc<AppState>>, body: Bytes) -> Respons
     }
 }
 
+async fn probe_one(st: &Arc<AppState>, model: &str) -> Result<(Value, Value, bool), String> {
+    let t = AppTransport {
+        st: st.clone(),
+        timeout: PROBE_CALL_TIMEOUT,
+    };
+    let now = clock::now();
+    let report = probe_model(&t, model, &ProbeOptions::default(), now as u64).await;
+    let store = ValidationStore::new(&st.config_dir);
+    let row = store
+        .record(model, &report.outcome)
+        .map_err(|_| "Could not save this model check. Check local configuration permissions.".to_string())?;
+    let passed = row.get("status").and_then(Value::as_str) == Some("passed");
+    let proofs = ProofStore::new(&st.config_dir);
+    let mut known = proofs.load(now as u64);
+    known.insert(model.to_string(), report.proof.clone());
+    let _ = proofs.save(&known);
+    let proof_json = serde_json::to_value(&report.proof).unwrap_or(Value::Null);
+    Ok((Value::Object(row), proof_json, passed))
+}
+
 /// `POST /api/validate-model`: the seven probes; writes `model-validation.json`
 /// (`proxy_app.py:476-514`) and the proof sidecar. One check at a time.
 pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
@@ -263,36 +347,265 @@ pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Res
             json!({"ok": false, "error": "A tool check is already running. Try again after it finishes."}),
         );
     };
-    let t = AppTransport {
-        st: st.clone(),
-        timeout: PROBE_CALL_TIMEOUT,
-    };
-    let now = clock::now();
-    let report = probe_model(&t, &model, &ProbeOptions::default(), now as u64).await;
-    let store = ValidationStore::new(&st.config_dir);
-    let row = match store.record(&model, &report.outcome) {
-        Ok(r) => r,
-        Err(_) => {
-            return json_response(
-                503,
-                json!({"ok": false, "error": "Could not save this model check. Check local configuration permissions."}),
-            );
+    {
+        let mut s = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.running = true;
+        s.source = "single".to_string();
+        s.total = 1;
+        s.completed = 0;
+        s.passed = 0;
+        s.failed = 0;
+        s.current_model = Some(model.clone());
+        s.current_step = "probing".to_string();
+        s.last_error = None;
+    }
+    let res = probe_one(&st, &model).await;
+    {
+        let mut s = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.running = false;
+        s.completed = 1;
+        s.current_model = None;
+        s.current_step = "idle".to_string();
+        s.last_run_epoch_s = Some(clock::now() as u64);
+        if let Ok((_, _, passed)) = &res {
+            if *passed {
+                s.passed = 1;
+            } else {
+                s.failed = 1;
+            }
         }
+    }
+    match res {
+        Ok((validation, proof, _)) => json_response(
+            200,
+            json!({
+                "ok": true,
+                "model": model,
+                "validation": validation,
+                "proof": proof,
+            }),
+        ),
+        Err(msg) => json_response(503, json!({"ok": false, "error": msg})),
+    }
+}
+
+async fn run_batch_job(st: Arc<AppState>, models: Vec<String>, source: &'static str) {
+    let Ok(_guard) = st.probe_lock.try_lock() else {
+        return;
     };
-    let proofs = ProofStore::new(&st.config_dir);
-    let mut known = proofs.load(now as u64);
-    known.insert(model.clone(), report.proof.clone());
-    let _ = proofs.save(&known);
-    json_response(
-        200,
-        json!({
-            "ok": true,
-            "model": model,
-            "validation": Value::Object(row),
-            "class": report.class,
-            "proof": report.proof,
-        }),
-    )
+    let total = models.len();
+    {
+        let mut s = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.running = true;
+        s.source = source.to_string();
+        s.total = total;
+        s.completed = 0;
+        s.passed = 0;
+        s.failed = 0;
+        s.current_model = None;
+        s.current_step = "probing".to_string();
+        s.last_error = None;
+    }
+    st.log(&format!("probe ({source}): starting slow check for {total} model(s)"));
+    for (idx, model) in models.iter().enumerate() {
+        {
+            let mut s = st
+                .probe_status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.current_model = Some(model.clone());
+            s.current_step = "probing".to_string();
+        }
+        match probe_one(&st, model).await {
+            Ok((validation, _, passed)) => {
+                let mut s = st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.completed += 1;
+                if passed {
+                    s.passed += 1;
+                    st.log(&format!("✓ probe ({}/{total}): {model} passed", idx + 1));
+                } else {
+                    s.failed += 1;
+                    let reason = validation
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("probe_failed");
+                    s.last_error = Some(format!("{model}: {reason}"));
+                    st.log(&format!(
+                        "✗ probe ({}/{total}): {model} failed ({reason})",
+                        idx + 1
+                    ));
+                }
+            }
+            Err(err) => {
+                let mut s = st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.completed += 1;
+                s.failed += 1;
+                s.last_error = Some(format!("{model}: {err}"));
+            }
+        }
+        if idx + 1 < total {
+            {
+                let mut s = st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.current_step = "pacing".to_string();
+            }
+            tokio::time::sleep(PROBE_PACE_DELAY).await;
+        }
+    }
+    {
+        let mut s = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.running = false;
+        s.current_model = None;
+        s.current_step = "idle".to_string();
+        s.last_run_epoch_s = Some(clock::now() as u64);
+        st.log(&format!(
+            "probe ({source}): finished {}/{} passed",
+            s.passed, total
+        ));
+    }
+}
+
+/// `GET /api/model-proofs`: extended probe proofs (context, output, vision, TTFT, tok/s).
+pub async fn model_proofs_get(State(st): State<Arc<AppState>>) -> Response {
+    let now = clock::now() as u64;
+    let proofs = ProofStore::new(&st.config_dir).load(now);
+    json_response(200, json!({"ok": true, "proofs": proofs}))
+}
+
+/// `GET /api/probe/status`: live batch/scheduled probe progress and 6-hour schedule state.
+pub async fn probe_status_get(State(st): State<Arc<AppState>>) -> Response {
+    let status = st
+        .probe_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    json_response(200, json!({"ok": true, "status": status}))
+}
+
+/// `POST /api/probe/batch`: enqueue selected models (or all API models when omitted) for slow sequential probing.
+pub async fn probe_batch(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    if st.pool.key_count() == 0 {
+        return json_response(400, json!({"ok": false, "error": "No API keys are configured."}));
+    }
+    let is_busy = st
+        .probe_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .running;
+    if is_busy {
+        return json_response(
+            409,
+            json!({"ok": false, "error": "A batch or scheduled check is already running."}),
+        );
+    }
+    let requested: Vec<String> = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("models")?.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .filter(|id| id.contains('/') && is_valid_model_id(id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let models = if requested.is_empty() {
+        fetch_api_ids(&st).await.unwrap_or_default()
+    } else {
+        requested
+    };
+    if models.is_empty() {
+        return json_response(
+            400,
+            json!({"ok": false, "error": "No valid models available to probe."}),
+        );
+    }
+    let count = models.len();
+    tokio::spawn(run_batch_job(st, models, "manual"));
+    json_response(200, json!({"ok": true, "queued": count}))
+}
+
+/// `POST /api/probe/auto`: enable/disable 6-hour scheduled slow polling (`00:00/06:00/12:00/18:00` local).
+pub async fn probe_auto_set(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return json_response(400, json!({"ok": false, "error": "Invalid JSON body."}));
+    };
+    let Some(enabled) = v.get("enabled").and_then(Value::as_bool) else {
+        return json_response(400, json!({"ok": false, "error": "`enabled` boolean is required."}));
+    };
+    let tz_min = v.get("tz_offset_min").and_then(Value::as_i64);
+    let now = clock::now() as u64;
+    let status = {
+        let mut s = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.auto_enabled = enabled;
+        if let Some(m) = tz_min {
+            s.tz_offset_secs = m.clamp(-14 * 60, 14 * 60) * 60;
+        }
+        s.next_run_epoch_s = enabled.then(|| next_slot_epoch_s(now, s.tz_offset_secs));
+        s.save_config(&st.config_dir);
+        s.clone()
+    };
+    json_response(200, json!({"ok": true, "status": status}))
+}
+
+/// Background scheduler for the 6-hour slow all-model check (`00:00`, `06:00`, `12:00`, `18:00`).
+pub fn spawn_auto_prober(st: Arc<AppState>) {
+    drop(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let should_run = {
+                let mut s = st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !s.auto_enabled || s.running || st.pool.key_count() == 0 {
+                    false
+                } else {
+                    let now = clock::now() as u64;
+                    let due = s.next_run_epoch_s.unwrap_or(0);
+                    if now >= due {
+                        s.next_run_epoch_s = Some(next_slot_epoch_s(now, s.tz_offset_secs));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if should_run {
+                if let Some(models) = fetch_api_ids(&st).await
+                    && !models.is_empty()
+                {
+                    run_batch_job(st.clone(), models, "scheduled").await;
+                } else {
+                    st.log("probe (scheduled): could not fetch API model list; skipped");
+                }
+            }
+        }
+    }));
 }
 
 /// The ids `GET /models` lists, through the normal rotation.
@@ -500,6 +813,17 @@ mod tests {
             live_catalog_settings(None, None),
             LiveCatalogSettings::default()
         );
+    }
+
+    #[test]
+    fn next_slot_aligns_to_six_hour_local_boundaries() {
+        // UTC+8 (28800s): 2026-01-01 14:30:00 local -> 18:00:00 local (3h30m = 12600s later)
+        let tz = 8 * 3600;
+        let now_utc = 1_767_249_000_u64; // 2026-01-01 06:30:00 UTC = 14:30:00 UTC+8
+        let next = next_slot_epoch_s(now_utc, tz);
+        assert_eq!(next - now_utc, 12_600);
+        assert_eq!((next as i64 + tz).rem_euclid(AUTO_SLOT_SECS), 0);
+    }
         let s = live_catalog_settings(Some("6"), Some("5"));
         assert_eq!(s.every, Duration::from_secs(6 * 3600));
         assert_eq!(s.max_models, 5);

@@ -500,6 +500,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/fallback", get(fallback_get).post(fallback_set))
         .route("/api/test-model", post(crate::prober::test_model))
         .route("/api/validate-model", post(crate::prober::validate_model))
+        .route("/api/model-proofs", get(crate::prober::model_proofs_get))
+        .route("/api/probe/status", get(crate::prober::probe_status_get))
+        .route("/api/probe/batch", post(crate::prober::probe_batch))
+        .route("/api/probe/auto", post(crate::prober::probe_auto_set))
         .route("/api/logs/stream", get(logs_stream))
 }
 
