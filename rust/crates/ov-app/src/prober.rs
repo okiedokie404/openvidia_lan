@@ -88,7 +88,11 @@ impl ProbeStatus {
             tz_offset_secs: self.tz_offset_secs,
         };
         if let Ok(text) = serde_json::to_string_pretty(&cfg) {
-            let _ = ov_config_core::atomic_write(&config_dir.join(AUTO_PROBE_FILE), text.as_bytes());
+            let _ = ov_config_core::atomic_write::atomic_write(
+                &config_dir.join(AUTO_PROBE_FILE),
+                &text,
+                0o600,
+            );
         }
     }
 }
