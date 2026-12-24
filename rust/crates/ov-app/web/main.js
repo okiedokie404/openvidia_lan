@@ -154,6 +154,7 @@ const I18N = {
     rank_empty_cap: 'No models loaded yet.',
     quality_unmeasured: 'quality not measured',
     explain_down: 'Circuit open or failing recently — switch to another model for now.',
+    explain_tool_failed: 'Latest tool check failed — avoid for tool-calling agents.',
     explain_fast: 'Fast first token and steady speed — great for interactive coding & chat.',
     explain_slow: 'Slow first token (thinking or queue) — better for deep reasoning tasks.',
     explain_steady: 'Verified tools & streaming — steady everyday performance.',
@@ -180,6 +181,7 @@ const I18N = {
     rank_empty_cap: '尚未載入模型清單。',
     quality_unmeasured: '未測品質',
     explain_down: '目前熔斷中或連續失敗，建議暫時改用其他模型。',
+    explain_tool_failed: '最新工具驗證未通過，不建議用於需要 Tool Calling 的 Coding Agent。',
     explain_fast: '首字快且生成流暢，適合日常寫程式與即時對話。',
     explain_slow: '首字等待較久（深度思考或排隊中），適合複雜推理任務。',
     explain_steady: '已通過工具與串流驗證，表現穩定。',
@@ -658,11 +660,12 @@ async function validateModel(id, button) {
 function explainModel(m, proof, bench) {
   const h = m.health
   if (h && (h.circuit_open || h.consecutive_failures > 0)) return t('explain_down')
+  if (m.validation && m.validation.status === 'failed') return t('explain_tool_failed')
   const ttftS = proof && Number.isFinite(proof.ttft_ms) ? proof.ttft_ms / 1000 : (h && Number.isFinite(h.p95_ttft_s) ? h.p95_ttft_s : (h && Number.isFinite(h.median_ttft) ? h.median_ttft : null))
   const tps = proof && Number.isFinite(proof.tokens_per_s) ? proof.tokens_per_s : (h && Number.isFinite(h.tokens_per_s) ? h.tokens_per_s : null)
   if (ttftS !== null && ttftS > 8) return t('explain_slow')
   if (ttftS !== null && ttftS <= 2.5 && (tps === null || tps >= 30)) return t('explain_fast')
-  if (proof || (bench && Number.isFinite(bench.quality))) return t('explain_steady')
+  if ((proof && proof.tools === true) || (bench && Number.isFinite(bench.quality))) return t('explain_steady')
   return ''
 }
 
@@ -734,6 +737,15 @@ function renderModelList() {
       const ow = document.createElement('span'); ow.className = 'browser-owner'; ow.textContent = m.owned_by
       info.appendChild(ow)
     }
+    const benchRow = benchByModel.get(m.id)
+    const proof = proofsByModel.get(m.id)
+    const note = explainModel(m, proof, benchRow)
+    if (note) {
+      const ex = document.createElement('span')
+      ex.className = 'model-explain'
+      ex.textContent = note
+      info.appendChild(ex)
+    }
     const evidence = validationState(m)
     const result = document.createElement('span'); result.className = `validation-badge ${evidence.kind}`
     const checkedAt = Date.parse(m.validation?.tested_at)
@@ -761,8 +773,6 @@ function renderModelList() {
       }
       info.appendChild(hb)
     }
-    const benchRow = benchByModel.get(m.id)
-    const proof = proofsByModel.get(m.id)
     if (proof) {
       const bits = []
       if (Number.isFinite(proof.ttft_ms)) bits.push(`TTFT ${(proof.ttft_ms / 1000).toFixed(2)}s`)
@@ -782,13 +792,6 @@ function renderModelList() {
       bb.className = 'health-badge'
       bb.textContent = `bench ${benchRow.quality.toFixed(2)}`
       info.appendChild(bb)
-    }
-    const note = explainModel(m, proof, benchRow)
-    if (note) {
-      const ex = document.createElement('span')
-      ex.className = 'model-explain'
-      ex.textContent = note
-      info.appendChild(ex)
     }
     item.appendChild(info)
     if (m.unavailable) {
@@ -1415,7 +1418,7 @@ function renderRankings() {
       : (Number.isFinite(h.tokens_per_s) ? h.tokens_per_s : null)
     const down = Boolean(h.circuit_open || h.consecutive_failures > 0)
     return { m, ttft, tps, down, p }
-  }).filter(r => r.ttft !== null || r.tps !== null || r.down)
+  }).filter(r => r.ttft !== null || r.tps !== null)
     .sort((a, b) => Number(a.down) - Number(b.down)
       || ((a.ttft ?? 999) - (b.ttft ?? 999))
       || ((b.tps ?? 0) - (a.tps ?? 0)))
