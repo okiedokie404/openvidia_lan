@@ -125,7 +125,8 @@ test('model health shows measured traffic and circuit state, with empty state', 
 test('traffic store adds p95 TTFT and tokens/s to model health', async () => {
   const d = dashboard(async url => {
     if (url === '/api/model-health') return reply({'vendor/good': {requests: 2, success: 2, failure_rate: 0, median_ttft: 0.4, circuit_open: false, consecutive_failures: 0}})
-    if (url === '/ops/traffic') return reply({models: [{model: 'vendor/good', samples: 10, reliability: 1, ttft_p50_s: 0.5, ttft_p95_s: 1.2, total_p50_s: 2.4, tokens_per_s: 42.5}]})
+    if (url === '/ops/traffic') return reply({models: [{model: 'vendor/good', samples: 10, reliability: 1, ttft_p50_s: 0.5, ttft_p95_s: 1.2, total_p50_s: 2.4, tokens_per_s: 42.5,
+      reasoning_tokens: 300, tool_calls: 4, length_finishes: 1, high_repetition_responses: 1, max_visible_repeat_ratio: 0.72}]})
     return reply({})
   })
   d.run("allModels = [{id:'vendor/good'}]")
@@ -136,6 +137,10 @@ test('traffic store adds p95 TTFT and tokens/s to model health', async () => {
   assert.match(text, /median TTFT 0\.4s/)
   assert.match(text, /p95 TTFT 1\.2s/)
   assert.match(text, /42\.5 tok\/s/)
+  assert.equal(row.children[0].children[2].textContent, 'repeat ×1')
+  assert.match(row.children[0].children[1].title, /reasoning tokens 300/)
+  assert.match(row.children[0].children[1].title, /max visible repeat 0\.72/)
+  assert.equal(d.run("allModels[0].health.high_repetition_responses"), 1)
 })
 
 test('daily bench shows quality with its source and a stale warning', async () => {
@@ -596,9 +601,19 @@ test('probe progress exposes the current stage, call number and pause control', 
   d.run("renderProbeStatus({...lastProbeStatus,paused:true,current_step:'paused',last_error:'account throttled'})")
   assert.match(d.nodes.get('probeProgressBar').textContent, /Paused — account throttled/)
   assert.equal(d.nodes.get('probePauseBtn').textContent, 'Resume')
+  assert.equal(d.nodes.get('probeCancelBtn').hidden, false)
+  assert.equal(d.nodes.get('probeCancelBtn').textContent, 'Cancel job')
 
-  d.run("renderProbeStatus({...lastProbeStatus,running:true,source:'single',paused:false})")
+  d.run("renderProbeStatus({...lastProbeStatus,paused:false,cancel_requested:true,current_step:'cancelling'})")
+  assert.match(d.nodes.get('probeProgressBar').textContent, /Cancelling…/)
+  assert.equal(d.nodes.get('probeCancelBtn').disabled, true)
+  assert.equal(d.nodes.get('probeCancelBtn').textContent, 'Cancelling…')
   assert.equal(d.nodes.get('probePauseBtn').hidden, true)
+
+  d.run("renderProbeStatus({...lastProbeStatus,running:true,source:'single',paused:false,cancel_requested:false})")
+  assert.equal(d.nodes.get('probePauseBtn').hidden, true)
+  assert.equal(d.nodes.get('probeCancelBtn').hidden, false)
+  assert.equal(d.nodes.get('probeCancelBtn').textContent, 'Cancel job')
 })
 
 test('capability panel reports measured facts without a composite score or rank', () => {
@@ -659,4 +674,30 @@ test('a degraded live stream stays in Tested tools until the model circuit opens
   assert.equal(d.run('validationState(allModels[1]).degraded'), true)
   assert.equal(d.run('healthDegradedCount(allModels[1].health)'), 2)
   assert.equal(d.run('validationState(allModels[2]).eligible'), false)
+})
+
+test('payload preview panel sends the pasted JSON and renders effective fields', async () => {
+  const calls = []
+  const d = dashboard(async (url, options) => {
+    calls.push({ url, options })
+    return reply({ ok: true, changed: true, original: { reasoning_effort: 'medium' }, effective: { reasoning_effort: 'high', tool_choice: 'auto' } })
+  })
+  d.run("$('payloadPreviewInput'); $('payloadPreviewResult')")
+  const input = d.nodes.get('payloadPreviewInput')
+  const button = d.nodes.get('payloadPreviewBtn')
+  const output = d.nodes.get('payloadPreviewResult')
+  input.value = JSON.stringify({ model: 'nvidia/nemotron-3.5-super-vl-120b-a12b', messages: [], reasoning_effort: 'medium' })
+  await button._listeners.click[0]()
+  assert.equal(calls[0].url, '/api/payload-preview')
+  assert.equal(calls[0].options.headers['X-OpenVidia-Token'], 'test-control-token')
+  assert.equal(JSON.parse(calls[0].options.body).reasoning_effort, 'medium')
+  assert.equal(output.hidden, false)
+  assert.match(output.textContent, /"reasoning_effort": "high"/)
+  assert.match(output.textContent, /"tool_choice": "auto"/)
+  assert.equal(button.disabled, false)
+
+  // Empty input gets a useful editable Super VL sample rather than a failed request.
+  input.value = ''
+  await button._listeners.click[0]()
+  assert.equal(JSON.parse(input.value).model, 'nvidia/nemotron-3.5-super-vl-120b-a12b')
 })

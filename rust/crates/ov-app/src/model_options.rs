@@ -287,6 +287,19 @@ pub fn apply_with(opts: &Value, payload: &mut Value) {
         }
         return;
     }
+    // A native client value is normalized even when the shipped configured
+    // effort is "auto". Responses clients use names such as minimal/xhigh/max
+    // that several upstreams do not accept literally (for example Step only
+    // exposes low/medium/high).
+    if let Some(client) = client_effort.as_deref()
+        && let Some(normalized) = native_effort(&model, client)
+    {
+        obj.insert(
+            "reasoning_effort".to_string(),
+            Value::String(normalized.to_string()),
+        );
+        return;
+    }
     if effort != "auto"
         && let Some(configured_effort) = native_effort(&model, &effort)
     {
@@ -692,6 +705,21 @@ mod tests {
         let mut q = json!({"model": "minimaxai/minimax-m3.1-flash"});
         apply_with(&opts, &mut q);
         assert_eq!(q["reasoning_effort"], json!("low"));
+
+        // Even with the shipped effort=auto, a client-supplied native level is
+        // normalized to the model's documented enum.
+        let defaults = defaults();
+        for (model, client, native) in [
+            ("stepfun-ai/step-5-preview", "max", "high"),
+            ("stepfun-ai/step-5-preview", "minimal", "low"),
+            ("minimaxai/minimax-m3.1-flash", "none", "low"),
+            ("minimaxai/minimax-m3.1-flash", "xhigh", "xhigh"),
+        ] {
+            let mut p = json!({"model": model, "reasoning_effort": client});
+            apply_with(&defaults, &mut p);
+            assert_eq!(p["reasoning_effort"], json!(native), "{model}: {client}");
+            assert!(p.get("chat_template_kwargs").is_none());
+        }
     }
 
     // config.py:256-257 — "auto" sends nothing for a model without a policy.

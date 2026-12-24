@@ -2,8 +2,10 @@
 //! prompts, response content, headers or keys. The bounded JSONL log survives restarts;
 //! the in-memory window powers `/ops/traffic` and route ordering.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,6 +20,13 @@ const WINDOW: usize = 256;
 const ORDER_WINDOW: usize = 20;
 const MIN_ORDER_SAMPLES: usize = 5;
 const MAX_LOG_BYTES: u64 = 1_000_000;
+/// Transient per-request text used only to estimate repetition at completion.
+/// It is never written to traffic.jsonl or exposed by an API.
+const REPETITION_SAMPLE_BYTES: usize = 32 * 1024;
+const REPETITION_WINDOW_CHARS: usize = 24;
+const REPETITION_STEP_CHARS: usize = 6;
+const REPETITION_MIN_WINDOWS: usize = 8;
+const HIGH_REPETITION_RATIO: f64 = 0.35;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +60,12 @@ pub struct TrafficSample {
     /// Number of assistant tool calls in this response, derived from indexes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_count: Option<u32>,
+    /// Fraction of repeated 24-character shingles in visible output, sampled
+    /// every six characters. Computed transiently; source text is never saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_repeat_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_repeat_ratio: Option<f64>,
     /// The user agent the client sent, when it sent one: who is asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
@@ -245,6 +260,40 @@ impl TrafficStore {
                     .iter()
                     .filter(|sample| sample.finish_reason.as_deref() == Some("length"))
                     .count();
+                let max_visible_repeat = samples
+                    .iter()
+                    .filter_map(|sample| sample.visible_repeat_ratio)
+                    .reduce(f64::max);
+                let recent_max_visible_repeat = recent
+                    .iter()
+                    .filter_map(|sample| sample.visible_repeat_ratio)
+                    .reduce(f64::max);
+                let max_reasoning_repeat = samples
+                    .iter()
+                    .filter_map(|sample| sample.reasoning_repeat_ratio)
+                    .reduce(f64::max);
+                let recent_max_reasoning_repeat = recent
+                    .iter()
+                    .filter_map(|sample| sample.reasoning_repeat_ratio)
+                    .reduce(f64::max);
+                let high_repetition_responses = samples
+                    .iter()
+                    .filter(|sample| {
+                        sample.visible_repeat_ratio.is_some_and(|r| r >= HIGH_REPETITION_RATIO)
+                            || sample
+                                .reasoning_repeat_ratio
+                                .is_some_and(|r| r >= HIGH_REPETITION_RATIO)
+                    })
+                    .count();
+                let recent_high_repetition_responses = recent
+                    .iter()
+                    .filter(|sample| {
+                        sample.visible_repeat_ratio.is_some_and(|r| r >= HIGH_REPETITION_RATIO)
+                            || sample
+                                .reasoning_repeat_ratio
+                                .is_some_and(|r| r >= HIGH_REPETITION_RATIO)
+                    })
+                    .count();
                 let recent_tokens: u64 = recent
                     .iter()
                     .filter(|sample| sample.outcome == Outcome::Complete)
@@ -276,6 +325,9 @@ impl TrafficStore {
                     "tool_call_responses": tool_call_responses,
                     "tool_calls": tool_calls,
                     "length_finishes": length_finishes,
+                    "max_visible_repeat_ratio": max_visible_repeat,
+                    "max_reasoning_repeat_ratio": max_reasoning_repeat,
+                    "high_repetition_responses": high_repetition_responses,
                     // The latest window reflects the current policy; the full window
                     // still carries the history for p95 and reliability.
                     "recent": {
@@ -289,6 +341,9 @@ impl TrafficStore {
                         "tool_call_responses": recent_tool_call_responses,
                         "tool_calls": recent_tool_calls,
                         "length_finishes": recent_length_finishes,
+                        "max_visible_repeat_ratio": recent_max_visible_repeat,
+                        "max_reasoning_repeat_ratio": recent_max_reasoning_repeat,
+                        "high_repetition_responses": recent_high_repetition_responses,
                     },
                 })
             })
@@ -321,6 +376,43 @@ fn percentile(values: &mut [f64], quantile: f64) -> Option<f64> {
     values.get(rank.saturating_sub(1)).copied()
 }
 
+fn push_sample_text(target: &mut String, piece: &str) {
+    for ch in piece.chars() {
+        if target.len() + ch.len_utf8() > REPETITION_SAMPLE_BYTES {
+            break;
+        }
+        target.push(ch);
+    }
+}
+
+/// Exact repeated-shingle ratio after lowercasing and dropping whitespace.
+/// A long copy-paste loop approaches 1.0; normal prose/source has mostly
+/// distinct windows. It is a diagnostic heuristic, never a hard failure.
+fn repetition_ratio(text: &str) -> Option<f64> {
+    let chars: Vec<char> = text
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if chars.len() < REPETITION_WINDOW_CHARS {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut windows = 0usize;
+    let mut repeated = 0usize;
+    let mut start = 0usize;
+    while start + REPETITION_WINDOW_CHARS <= chars.len() {
+        let mut h = DefaultHasher::new();
+        chars[start..start + REPETITION_WINDOW_CHARS].hash(&mut h);
+        windows += 1;
+        if !seen.insert(h.finish()) {
+            repeated += 1;
+        }
+        start += REPETITION_STEP_CHARS;
+    }
+    (windows >= REPETITION_MIN_WINDOWS).then(|| repeated as f64 / windows as f64)
+}
+
 /// One observation per client request. Dropping an unfinished body is evidence of a
 /// disconnected client, not a successful response.
 #[derive(Debug)]
@@ -336,6 +428,8 @@ pub struct Observation {
     reasoning_tokens: Option<u64>,
     finish_reason: Option<String>,
     tool_slots: u32,
+    visible_sample: String,
+    reasoning_sample: String,
     finished: bool,
 }
 
@@ -353,6 +447,8 @@ impl Observation {
             reasoning_tokens: None,
             finish_reason: None,
             tool_slots: 0,
+            visible_sample: String::new(),
+            reasoning_sample: String::new(),
             finished: false,
         }
     }
@@ -403,6 +499,24 @@ impl Observation {
             return;
         };
         for choice in choices {
+            let output = choice
+                .get("delta")
+                .or_else(|| choice.get("message"));
+            if let Some(content) = output
+                .and_then(|o| o.get("content"))
+                .and_then(Value::as_str)
+            {
+                push_sample_text(&mut self.visible_sample, content);
+            }
+            if let Some(reasoning) = output
+                .and_then(|o| {
+                    o.get("reasoning_content")
+                        .or_else(|| o.get("reasoning"))
+                })
+                .and_then(Value::as_str)
+            {
+                push_sample_text(&mut self.reasoning_sample, reasoning);
+            }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
                 && !reason.is_empty()
                 && reason.len() <= 32
@@ -476,6 +590,8 @@ impl Observation {
             finish_reason: self.finish_reason.clone(),
             reasoning_tokens: self.reasoning_tokens,
             tool_call_count: (self.tool_slots > 0).then_some(self.tool_slots),
+            visible_repeat_ratio: repetition_ratio(&self.visible_sample),
+            reasoning_repeat_ratio: repetition_ratio(&self.reasoning_sample),
             client: self.caller.user_agent.clone(),
             client_addr: self.caller.peer.map(|peer| peer.to_string()),
         });
@@ -510,6 +626,8 @@ mod tests {
             finish_reason: None,
             reasoning_tokens: None,
             tool_call_count: None,
+            visible_repeat_ratio: None,
+            reasoning_repeat_ratio: None,
             client: None,
             client_addr: None,
         }
@@ -602,8 +720,9 @@ mod tests {
         let store = Arc::new(TrafficStore::load(dir.path()));
         let mut observation = Observation::new(&store, "openvidia", Caller::default());
         observation.served("vendor/model", None, false);
+        let repeated = "private repeated text ".repeat(40);
         observation.on_json(&json!({
-            "choices": [{"delta": {"content": "private repeated text"}}],
+            "choices": [{"delta": {"content": repeated}}],
             "usage": {
                 "completion_tokens": 20,
                 "completion_tokens_details": {"reasoning_tokens": 12}
@@ -624,12 +743,18 @@ mod tests {
         assert_eq!(sample["finish_reason"], "length");
         assert_eq!(sample["reasoning_tokens"], 12);
         assert_eq!(sample["tool_call_count"], 2);
+        assert!(
+            sample["visible_repeat_ratio"].as_f64().unwrap() > 0.8,
+            "repeated paragraph must be detected"
+        );
         let row = &store.snapshot()["models"][0];
         assert_eq!(row["length_finishes"], 1);
         assert_eq!(row["reasoning_tokens"], 12);
         assert_eq!(row["tool_calls"], 2);
         assert_eq!(row["tool_call_responses"], 1);
         assert_eq!(row["recent"]["length_finishes"], 1);
+        assert_eq!(row["high_repetition_responses"], 1);
+        assert!(row["max_visible_repeat_ratio"].as_f64().unwrap() > 0.8);
     }
 
     #[test]

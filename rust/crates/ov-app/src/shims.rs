@@ -153,7 +153,7 @@ fn cached_proofs(config_dir: &Path) -> BTreeMap<String, ov_probe::proof::Proof> 
 /// A model may receive images only while `model-proof.json` holds a fresh
 /// `vision=true` proof. The proof comes from the short-lived cache, so a check run
 /// by the dashboard takes effect within a minute, without restarting the proxy.
-fn model_has_vision(st: &AppState, model: &str) -> bool {
+pub(crate) fn model_has_vision(st: &AppState, model: &str) -> bool {
     cached_proofs(&st.config_dir)
         .get(model)
         .is_some_and(|proof| proof.vision == Some(true))

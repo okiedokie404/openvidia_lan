@@ -232,8 +232,19 @@ pub fn build_chat_payload(body: &Value, model: &str, vision: bool, ids: IdGen<'_
         .and_then(Value::as_str)
         .filter(|e| !e.is_empty())
         .or_else(|| body.get("reasoning_effort").and_then(Value::as_str));
-    let native_effort_model = model == "moonshotai/kimi-k3.1-pro"
-        || model.eq_ignore_ascii_case("nvidia/nemotron-3.5-super-vl-120b-a12b");
+    // Keep in sync with ov-app model_options::native_effort. These endpoints
+    // understand reasoning_effort directly; translating their client level to
+    // chat_template_kwargs here either gets ignored or leaves two conflicting
+    // controls in the same payload.
+    let native_effort_model = matches!(
+        model.to_ascii_lowercase().as_str(),
+        "moonshotai/kimi-k3.1-pro"
+            | "z-ai/glm-5.3-flash"
+            | "thinkingmachines/inkling-2-small"
+            | "minimaxai/minimax-m3.1-flash"
+            | "stepfun-ai/step-5-preview"
+            | "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    );
     if native_effort_model {
         if let Some(effort) = effort {
             // The app's model_options layer normalizes generic levels onto the
@@ -665,6 +676,24 @@ mod tests {
         assert_eq!(p["reasoning_effort"], json!("medium"));
         assert!(p.get("chat_template_kwargs").is_none());
         assert!(p.get("temperature").is_none());
+    }
+
+    #[test]
+    fn all_native_effort_models_skip_the_generic_thinking_toggle() {
+        for model in [
+            "moonshotai/kimi-k3.1-pro",
+            "z-ai/glm-5.3-flash",
+            "thinkingmachines/inkling-2-small",
+            "minimaxai/minimax-m3.1-flash",
+            "stepfun-ai/step-5-preview",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        ] {
+            let mut g = ids();
+            let body = json!({"input": "x", "reasoning": {"effort": "high"}});
+            let p = build_chat_payload(&body, model, false, &mut g);
+            assert_eq!(p["reasoning_effort"], json!("high"), "{model}");
+            assert!(p.get("chat_template_kwargs").is_none(), "{model}");
+        }
     }
 
     #[test]

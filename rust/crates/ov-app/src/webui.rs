@@ -79,6 +79,20 @@ fn upstream_payload(st: &AppState) -> Value {
     json!({"status": status, "healthy": healthy, "total": total, "endpoints": endpoints})
 }
 
+pub const FORK_ID: &str = "okiedokie404/openvidia_lan";
+pub const FORK_FEATURES: [&str; 10] = [
+    "lan-access",
+    "probe-pacer",
+    "durable-probe-jobs",
+    "super-vl-native-reasoning",
+    "noarg-forced-tool-guard",
+    "session-pinning",
+    "traffic-loop-diagnostics",
+    "cjk-aware-compaction",
+    "payload-preview",
+    "soft-latency-health",
+];
+
 async fn status(State(st): State<Arc<AppState>>) -> Response {
     let (live, total) = st.pool.count_live();
     json_response(
@@ -86,7 +100,12 @@ async fn status(State(st): State<Arc<AppState>>) -> Response {
         json!({"running": st.running.load(Ordering::Relaxed), "port": st.port, "keys": total,
             "cooldowns": total - live.min(total), "upstream": upstream_payload(&st),
             "keys_file_differs": crate::keycheck::state_differs(&st),
-            "capacity": st.capacity_json()}),
+            "capacity": st.capacity_json(),
+            "build": {
+                "version": env!("CARGO_PKG_VERSION"),
+                "fork": FORK_ID,
+                "features": FORK_FEATURES,
+            }}),
     )
 }
 
@@ -423,6 +442,138 @@ async fn fallback_set(State(st): State<Arc<AppState>>, body: Bytes) -> Response 
     )
 }
 
+const PREVIEW_FIELDS: [&str; 14] = [
+    "model",
+    "reasoning_effort",
+    "chat_template_kwargs",
+    "temperature",
+    "top_p",
+    "tool_choice",
+    "parallel_tool_calls",
+    "max_tokens",
+    "max_completion_tokens",
+    "stream",
+    "stop",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+];
+
+fn preview_view(payload: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in PREVIEW_FIELDS {
+        if let Some(value) = payload.get(key) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Read-only explanation of what a client payload becomes after its protocol
+/// adapter, model options and provider normalization. Messages and tool
+/// schemas are counted only, never echoed back.
+fn effective_payload_preview(st: &AppState, input: &Value) -> Result<Value, String> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| "Payload must be a JSON object.".to_string())?;
+    let wrapped_protocol = obj
+        .get("protocol")
+        .and_then(Value::as_str)
+        .filter(|p| matches!(*p, "chat_completions" | "chat" | "responses" | "anthropic" | "messages"));
+    let (protocol, model, adapted) = if let Some(protocol) = wrapped_protocol {
+        let model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Wrapper form requires an explicit provider/model id.".to_string())?;
+        let raw = obj
+            .get("payload")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "Wrapper form requires payload to be a JSON object.".to_string())?;
+        let raw = Value::Object(raw.clone());
+        let adapted = match protocol {
+            "chat_completions" | "chat" => {
+                let mut p = raw;
+                p["model"] = json!(model);
+                p
+            }
+            "responses" => {
+                let vision = crate::shims::model_has_vision(st, model);
+                let mut n = 0u64;
+                let mut ids = |prefix: &str| {
+                    n += 1;
+                    format!("{prefix}{n}")
+                };
+                ov_protocol::responses::build_chat_payload(&raw, model, vision, &mut ids)
+            }
+            "anthropic" | "messages" => {
+                let vision = crate::shims::model_has_vision(st, model);
+                let mut n = 0u64;
+                let mut ids = |prefix: &str| {
+                    n += 1;
+                    format!("{prefix}{n}")
+                };
+                ov_protocol::anthropic::build_chat_payload(&raw, model, vision, &mut ids)
+            }
+            _ => return Err("Unsupported preview protocol.".to_string()),
+        };
+        (
+            match protocol {
+                "responses" => "responses",
+                "anthropic" | "messages" => "anthropic",
+                _ => "chat_completions",
+            },
+            model.to_string(),
+            adapted,
+        )
+    } else {
+        let model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "A provider/model id is required.".to_string())?;
+        ("chat_completions", model.to_string(), input.clone())
+    };
+    if !model.contains('/') || !is_valid_model_id(&model) {
+        return Err("Use an explicit, valid provider/model id for the preview.".to_string());
+    }
+    let original = preview_view(&adapted);
+    let mut effective = adapted;
+    crate::model_options::apply(&st.config_dir, &mut effective);
+    let profile = crate::model_profiles::get(Some(&model));
+    crate::model_profiles::normalize_payload(&profile, &mut effective);
+    let effective_view = preview_view(&effective);
+    Ok(json!({
+        "ok": true,
+        "protocol": protocol,
+        "model": model,
+        "policy": {
+            "thinking": crate::model_options::policy(&model).0,
+            "reasoning_effort": crate::model_options::policy(&model).1,
+        },
+        "original": original,
+        "effective": effective_view,
+        "changed": original != effective_view,
+        "messages": effective.get("messages").and_then(Value::as_array).map_or(0, Vec::len),
+        "tools_declared": effective.get("tools").and_then(Value::as_array).map_or(0, Vec::len),
+        "note": "Preview only; no upstream request is sent. original is after protocol translation and before model policy/normalization.",
+    }))
+}
+
+async fn payload_preview(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    if body.len() > 256 * 1024 {
+        return json_response(
+            413,
+            json!({"ok": false, "error": "Preview payload exceeds 256 KiB."}),
+        );
+    }
+    let Ok(input) = serde_json::from_slice::<Value>(&body) else {
+        return json_response(400, json!({"ok": false, "error": "Invalid JSON body."}));
+    };
+    match effective_payload_preview(&st, &input) {
+        Ok(preview) => json_response(200, preview),
+        Err(error) => json_response(400, json!({"ok": false, "error": error})),
+    }
+}
+
 /// Live log stream: history first, then new events; a heartbeat comment every 2 s.
 async fn logs_stream(State(st): State<Arc<AppState>>) -> Response {
     let body = Body::from_stream(stream::unfold(
@@ -498,12 +649,14 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/thinking", get(thinking_get).post(thinking_set))
         .route("/api/reasoning-effort", get(effort_get).post(effort_set))
         .route("/api/fallback", get(fallback_get).post(fallback_set))
+        .route("/api/payload-preview", post(payload_preview))
         .route("/api/test-model", post(crate::prober::test_model))
         .route("/api/validate-model", post(crate::prober::validate_model))
         .route("/api/model-proofs", get(crate::prober::model_proofs_get))
         .route("/api/probe/status", get(crate::prober::probe_status_get))
         .route("/api/probe/batch", post(crate::prober::probe_batch))
         .route("/api/probe/pause", post(crate::prober::probe_pause))
+        .route("/api/probe/cancel", post(crate::prober::probe_cancel))
         .route("/api/probe/auto", post(crate::prober::probe_auto_set))
         .route("/api/probe/timezone", post(crate::prober::probe_timezone_sync))
         .route("/api/logs/stream", get(logs_stream))
@@ -547,5 +700,64 @@ mod tests {
             Err("index out of range")
         );
         assert_eq!(index_of(&json!({}), 2), Err("index required"));
+    }
+
+    #[test]
+    fn effective_payload_preview_shows_normalization_without_echoing_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keys.json"), r#"["nvapi-test-key-1"]"#).unwrap();
+        let st = crate::app::build_with(dir.path(), 1919, false, dir.path().join("data"))
+            .unwrap()
+            .state;
+        let model = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+        let input = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "private prompt must not be echoed"}],
+            "reasoning_effort": "medium",
+            "tools": [{
+                "type": "function",
+                "function": {"name": "list_projects", "parameters": {"type": "object", "properties": {}}}
+            }],
+            "tool_choice": "required"
+        });
+        let preview = effective_payload_preview(&st, &input).unwrap();
+        assert_eq!(preview["original"]["reasoning_effort"], "medium");
+        assert_eq!(preview["effective"]["reasoning_effort"], "high");
+        assert_eq!(preview["original"]["tool_choice"], "required");
+        assert_eq!(preview["effective"]["tool_choice"], "auto");
+        assert!(preview["effective"].get("chat_template_kwargs").is_none());
+        assert!(preview["effective"].get("temperature").is_none());
+        assert_eq!(preview["changed"], true);
+        assert_eq!(preview["messages"], 1);
+        assert_eq!(preview["tools_declared"], 1);
+        assert!(!preview.to_string().contains("private prompt"));
+
+        let unchanged = effective_payload_preview(&st, &json!({"model": model})).unwrap();
+        assert_eq!(unchanged["changed"], false);
+        assert!(unchanged["effective"].get("reasoning_effort").is_none());
+
+        let wrapped = json!({
+            "protocol": "responses",
+            "model": model,
+            "payload": {
+                "input": "private responses prompt",
+                "reasoning": {"effort": "high"},
+                "tools": [{
+                    "type": "function",
+                    "name": "list_projects",
+                    "parameters": {"type": "object", "properties": {}}
+                }],
+                "tool_choice": {"type": "function", "name": "list_projects"}
+            }
+        });
+        let responses = effective_payload_preview(&st, &wrapped).unwrap();
+        assert_eq!(responses["protocol"], "responses");
+        assert_eq!(responses["effective"]["reasoning_effort"], "high");
+        assert_eq!(responses["effective"]["tool_choice"], "auto");
+        assert!(responses["effective"].get("chat_template_kwargs").is_none());
+        assert_eq!(responses["changed"], true);
+        assert_eq!(responses["messages"], 1);
+        assert!(!responses.to_string().contains("private responses prompt"));
+        assert!(effective_payload_preview(&st, &json!({"model": "openvidia"})).is_err());
     }
 }

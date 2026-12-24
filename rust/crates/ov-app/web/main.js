@@ -143,6 +143,10 @@ const I18N = {
     models_help: 'Choose a model here, then select openvidia/openvidia in your client. Check tools verifies streaming, tool calls, context, output, vision, and speed.',
     select_all: 'Select all', check_selected: 'Check selected', check_all: 'Check all (slow)',
     pause_job: 'Pause', resume_job: 'Resume', pause_probe_tip: 'Pause before the next upstream call; completed models stay saved.',
+    cancel_job: 'Cancel job', cancelling_job: 'Cancelling…', cancel_probe_tip: 'Stop the job before its next upstream call; completed models stay saved.',
+    preview_title: 'Inspect effective request fields',
+    preview_help: 'Paste a chat/completions JSON payload, or {protocol:"responses"|"anthropic",model:"provider/model",payload:{...}} to preview that adapter first. Nothing is sent upstream; messages are never echoed.',
+    preview_run: 'Preview effective payload',
     checking: 'Checking…', tools_passed: 'Tools passed', tool_check_failed: 'Tool check failed',
     probe_fetching: 'Fetching the model catalog', probe_waiting_pool: 'Waiting for usable keys',
     probe_starting: 'Preparing the next model', probe_queued: 'Queued to resume', probe_finished: 'Finishing the job',
@@ -150,7 +154,7 @@ const I18N = {
     probe_context: 'Context window check', probe_output: 'Maximum output check', probe_vision: 'Vision check',
     probe_pacing: 'Cooldown between models', probe_generic: 'Running model checks',
     probe_paused: 'Paused', probe_call: 'call', probe_wait_hint: 'The job will continue when usable keys return.',
-    job_paused_toast: 'Probe job paused', job_resumed_toast: 'Probe job resumed',
+    job_paused_toast: 'Probe job paused', job_resumed_toast: 'Probe job resumed', job_cancelled_toast: 'Probe job cancelled',
     auto_probe: 'Auto-check every 6h (00/06/12/18)',
     auto_probe_tip: 'Runs a slow one-by-one check across all catalog models at 00:00, 06:00, 12:00, and 18:00 local time. Probe calls are spaced at least 2.5 seconds apart, below the 28 RPM limit.',
     rank_speed_title: 'Live Traffic Performance',
@@ -186,6 +190,10 @@ const I18N = {
     models_help: '在此選擇模型後，於客戶端選用 openvidia/openvidia。檢查工具會實測串流、工具呼叫、上下文上限、最大輸出、讀圖與速度。',
     select_all: '全選目前清單', check_selected: '批次測試已選', check_all: '全模型慢速輪詢',
     pause_job: '暫停', resume_job: '繼續', pause_probe_tip: '在下一次上游呼叫前暫停；已完成的模型會保留。',
+    cancel_job: '取消工作', cancelling_job: '正在取消…', cancel_probe_tip: '在下一次上游呼叫前停止工作；已完成模型的證據會保留。',
+    preview_title: '檢視實際送出的請求欄位',
+    preview_help: '貼上 chat/completions JSON，或 {protocol:"responses"|"anthropic",model:"provider/model",payload:{...}} 先預覽 adapter 轉換。不送出上游請求，也不回顯訊息內容。',
+    preview_run: '預覽有效 payload',
     checking: '檢查中…', tools_passed: '工具檢查通過', tool_check_failed: '工具檢查失敗',
     probe_fetching: '正在取得模型目錄', probe_waiting_pool: '正在等待可用的 Key',
     probe_starting: '準備下一個模型', probe_queued: '已排隊，等待繼續', probe_finished: '正在結束工作',
@@ -193,7 +201,7 @@ const I18N = {
     probe_context: '上下文長度檢查', probe_output: '最大輸出檢查', probe_vision: '視覺能力檢查',
     probe_pacing: '模型之間冷卻', probe_generic: '正在執行模型檢查',
     probe_paused: '已暫停', probe_call: '次請求', probe_wait_hint: '可用 Key 恢復後會自動繼續。',
-    job_paused_toast: '批次檢查已暫停', job_resumed_toast: '批次檢查已繼續',
+    job_paused_toast: '批次檢查已暫停', job_resumed_toast: '批次檢查已繼續', job_cancelled_toast: '批次檢查已取消',
     auto_probe: '每 6 小時自動檢測 (00/06/12/18)',
     auto_probe_tip: '於當地時間 00:00、06:00、12:00、18:00 逐一慢速輪詢所有模型。每次探針請求至少間隔 2.5 秒，維持在 28 RPM 上限以下。',
     rank_speed_title: '即時流量表現',
@@ -1276,13 +1284,22 @@ function renderHealth(list) {
     const p95 = Number.isFinite(h.p95_ttft_s) ? ` · p95 TTFT ${h.p95_ttft_s}s` : ''
     const tps = Number.isFinite(h.tokens_per_s) ? ' · ' + h.tokens_per_s.toFixed(1) + ' tok/s E2E' : ''
     detail.textContent = `${h.requests} req · ${h.success || 0} ok · ${Math.round((h.failure_rate || 0) * 100)}% fail${ttft}${p95}${tps}`
-    detail.title = `gateway timeouts ${h.gateway_timeouts || 0}; rate limits ${h.rate_limited || 0}; too slow ${h.too_slow || 0}; slow streak ${h.slow_streak || 0}; hard failures ${h.consecutive_failures || 0}`
+    detail.title = 'gateway timeouts ' + (h.gateway_timeouts || 0) + '; rate limits ' + (h.rate_limited || 0)
+      + '; too slow ' + (h.too_slow || 0) + '; slow streak ' + (h.slow_streak || 0) + '; hard failures ' + (h.consecutive_failures || 0)
+      + '; reasoning tokens ' + (h.reasoning_tokens || 0) + '; length finishes ' + (h.length_finishes || 0)
+      + '; tool calls ' + (h.tool_calls || 0) + '; repeated responses ' + (h.high_repetition_responses || 0)
+      + '; max visible repeat ' + (Number.isFinite(h.max_visible_repeat_ratio) ? h.max_visible_repeat_ratio.toFixed(2) : 'n/a')
     info.appendChild(detail)
     if (h.circuit_open) {
       const badge = document.createElement('span'); badge.className = 'health-badge health-bad'; badge.textContent = 'circuit open'
       info.appendChild(badge)
     } else if (healthDegradedCount(h) > 0) {
       const badge = document.createElement('span'); badge.className = 'health-badge health-slow'; badge.textContent = lang === 'zh' ? '降級' : 'degraded'
+      info.appendChild(badge)
+    } else if ((h.high_repetition_responses || 0) > 0) {
+      const badge = document.createElement('span'); badge.className = 'health-badge health-slow'
+      badge.textContent = (lang === 'zh' ? '重複 ×' : 'repeat ×') + h.high_repetition_responses
+      badge.title = 'Repeated-shingle heuristic; open details for the raw ratio. This is a warning, not an automatic failure.'
       info.appendChild(badge)
     }
     item.appendChild(info)
@@ -1298,6 +1315,7 @@ async function pollHealth() {
     ])
     const map = rows && typeof rows === 'object' ? rows : {}
     const measured = new Map(((traffic && traffic.models) || []).map(r => [r.model, r]))
+    const healthRows = { ...map }
     allModels = allModels.map(m => {
       const t = measured.get(m.id)
       const h = map[m.id] || m.health || null
@@ -1311,11 +1329,19 @@ async function pollHealth() {
         reliability: t.reliability,
         p95_ttft_s: t.ttft_p95_s,
         total_p50_s: t.total_p50_s,
-        tokens_per_s: t.tokens_per_s
+        tokens_per_s: t.tokens_per_s,
+        reasoning_tokens: t.reasoning_tokens,
+        tool_call_responses: t.tool_call_responses,
+        tool_calls: t.tool_calls,
+        length_finishes: t.length_finishes,
+        max_visible_repeat_ratio: t.max_visible_repeat_ratio,
+        max_reasoning_repeat_ratio: t.max_reasoning_repeat_ratio,
+        high_repetition_responses: t.high_repetition_responses
       }
+      healthRows[m.id] = { ...(healthRows[m.id] || {}), ...merged }
       return { ...m, health: merged }
     })
-    renderHealth(rows)
+    renderHealth(healthRows)
     if (allModels.length) renderModelList()
   } catch (e) {
     const st = $('healthStatus')
@@ -1406,13 +1432,23 @@ function renderProbeStatus(st) {
   const autoChk = $('autoProbeToggle')
   const nextEl = $('autoProbeNext')
   const pauseBtn = $('probePauseBtn')
+  const cancelBtn = $('probeCancelBtn')
   if (autoChk) autoChk.checked = Boolean(st && st.auto_enabled)
   if (pauseBtn) {
-    const canPause = Boolean(st && st.running && st.source !== 'single')
+    const canPause = Boolean(st && st.running && st.source !== 'single' && !st.cancel_requested)
     pauseBtn.hidden = !canPause
     if (canPause) {
       pauseBtn.textContent = st.paused ? t('resume_job') : t('pause_job')
       pauseBtn.title = t('pause_probe_tip')
+    }
+  }
+  if (cancelBtn) {
+    const canCancel = Boolean(st && st.running)
+    cancelBtn.hidden = !canCancel
+    cancelBtn.disabled = Boolean(st && st.cancel_requested)
+    if (canCancel) {
+      cancelBtn.textContent = st.cancel_requested ? t('cancelling_job') : t('cancel_job')
+      cancelBtn.title = t('cancel_probe_tip')
     }
   }
   if (nextEl) {
@@ -1435,7 +1471,7 @@ function renderProbeStatus(st) {
     fetching: 'probe_fetching', waiting_pool: 'probe_waiting_pool', starting: 'probe_starting',
     queued: 'probe_queued', finishing: 'probe_finished', reply: 'probe_reply', stream: 'probe_stream',
     tools: 'probe_tools', context: 'probe_context', output: 'probe_output', vision: 'probe_vision',
-    pacing: 'probe_pacing', paused: 'probe_paused',
+    pacing: 'probe_pacing', paused: 'probe_paused', cancelling: 'cancelling_job',
   }
   let stepText = t(stepKeys[st.current_step] || 'probe_generic')
   if (st.paused) {
@@ -1616,6 +1652,22 @@ if (probePauseBtn) {
     }
   })
 }
+const probeCancelBtn = $('probeCancelBtn')
+if (probeCancelBtn) {
+  probeCancelBtn.addEventListener('click', async () => {
+    if (!confirm(t('cancel_probe_tip'))) return
+    probeCancelBtn.disabled = true
+    try {
+      const r = await api('POST', '/api/probe/cancel', {})
+      if (r && r.status) renderProbeStatus(r.status)
+      toast(t('job_cancelled_toast'), 'ok')
+      await pollProbeStatus()
+    } catch (e) {
+      toast(e.message, 'error')
+      probeCancelBtn.disabled = false
+    }
+  })
+}
 const autoToggle = $('autoProbeToggle')
 if (autoToggle) {
   autoToggle.addEventListener('change', async () => {
@@ -1633,6 +1685,49 @@ if (autoToggle) {
     } catch (e) {
       autoToggle.checked = !autoToggle.checked
       toast(e.message, 'error')
+    }
+  })
+}
+
+function defaultPreviewPayload() {
+  const selected = activeModel && activeModel.includes('/') && activeModel !== 'openvidia/openvidia'
+    ? activeModel
+    : 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+  return JSON.stringify({
+    model: selected,
+    messages: [{ role: 'user', content: 'Replace with the actual harness messages' }],
+    reasoning_effort: 'medium',
+    tools: [{
+      type: 'function',
+      function: { name: 'list_projects', description: 'List projects', parameters: { type: 'object', properties: {} } },
+    }],
+    tool_choice: 'required',
+  }, null, 2)
+}
+const payloadPreviewBtn = $('payloadPreviewBtn')
+if (payloadPreviewBtn) {
+  payloadPreviewBtn.addEventListener('click', async () => {
+    const input = $('payloadPreviewInput')
+    const output = $('payloadPreviewResult')
+    if (!input || !output) return
+    if (!input.value.trim()) input.value = defaultPreviewPayload()
+    let payload
+    try {
+      payload = JSON.parse(input.value)
+    } catch (e) {
+      return toast('Invalid JSON: ' + e.message, 'error')
+    }
+    payloadPreviewBtn.disabled = true
+    try {
+      const preview = await api('POST', '/api/payload-preview', payload)
+      output.hidden = false
+      output.textContent = JSON.stringify(preview, null, 2)
+    } catch (e) {
+      output.hidden = false
+      output.textContent = e.message
+      toast(e.message, 'error')
+    } finally {
+      payloadPreviewBtn.disabled = false
     }
   })
 }

@@ -606,6 +606,12 @@ header{
 .cli-tab.active{background:rgba(118,185,0,0.12);border-color:var(--nv-accent);color:var(--nv-accent);font-weight:700}
 
 .cli-setup{max-width:100%}
+.payload-preview{margin-top:16px;border-top:1px solid var(--nv-line-soft);padding-top:12px}
+.payload-preview summary{cursor:pointer;font-weight:600;font-size:13px}
+.payload-preview-help{margin:8px 0;color:var(--nv-text-2);font-size:12px;line-height:1.5}
+#payloadPreviewInput{width:100%;box-sizing:border-box;min-height:150px;resize:vertical;border:1px solid var(--nv-line);border-radius:8px;background:var(--nv-bg-deep);color:var(--nv-text);padding:10px;font:12px/1.5 var(--nv-font-mono)}
+.payload-preview-actions{margin-top:8px}
+.payload-preview-result{margin-top:10px;max-height:360px;overflow:auto;white-space:pre-wrap;word-break:break-word;border:1px solid var(--nv-line-soft);border-radius:8px;padding:10px;background:var(--nv-bg-deep);font:12px/1.5 var(--nv-font-mono)}
 .cli-setup-content h4{margin:0 0 var(--nv-s-2);font-family:var(--nv-font-display);font-size:var(--nv-fs-3);color:var(--nv-text-2);font-weight:700;text-transform:uppercase;letter-spacing:.05em}
 .cli-step{margin-bottom:var(--nv-s-3)}
 .cli-step-label{font-family:var(--nv-font-mono);font-size:var(--nv-fs-1);color:var(--nv-accent);margin-bottom:5px;font-weight:600;text-transform:uppercase;letter-spacing:.05em}
@@ -842,7 +848,7 @@ header{
   cursor: pointer;
 }
 .probe-auto-toggle { margin: 0; font-size: 12px; }
-#probePauseBtn[hidden] { display: none; }
+#probePauseBtn[hidden], #probeCancelBtn[hidden] { display: none; }
 .probe-progress {
   margin-bottom: 10px;
   padding: 8px 12px;

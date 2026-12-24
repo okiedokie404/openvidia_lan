@@ -105,7 +105,12 @@ success and error counts, TTFT p50 and p95, total p50, summed completion tokens
 and tokens per second. Rows also expose summed `reasoning_tokens`,
 `tool_call_responses`, `tool_calls` and `length_finishes` so a degenerate long
 completion can be distinguished from many short tool turns without retaining
-content. Reliability excludes `client_disconnected` samples from both numerator
+content. Each sample may also carry `visible_repeat_ratio` / `reasoning_repeat_ratio`:
+the fraction of repeated normalized 24-character shingles sampled every six
+characters. Text is held only transiently in request memory (first 32 KiB per
+channel) to compute that number; it is never appended to traffic.jsonl or
+returned by an API. Rows expose the maximum ratios and counts of responses at
+or above 0.35 (a warning heuristic, not a hard failure). Reliability excludes `client_disconnected` samples from both numerator
 and denominator because a client closing its own connection is not a model
 failure. Each row also carries a `recent` object for the last 20
 samples, the same window routing uses, so a client that shows the tab reflects a

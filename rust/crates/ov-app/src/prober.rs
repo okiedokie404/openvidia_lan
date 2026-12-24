@@ -78,6 +78,7 @@ pub struct ProbeStatus {
     /// Current probe stage (`reply`, `stream`, `tools`, ...), call counter and pause state.
     pub current_call: usize,
     pub paused: bool,
+    pub cancel_requested: bool,
     pub auto_enabled: bool,
     pub tz_offset_secs: i64,
     pub tz_name: Option<String>,
@@ -199,6 +200,7 @@ pub struct AppTransport {
     pub timeout: Duration,
     track_status: bool,
     budget_blocked: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 impl AppTransport {
@@ -208,6 +210,7 @@ impl AppTransport {
             timeout,
             track_status,
             budget_blocked: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
         }
     }
 }
@@ -244,15 +247,20 @@ fn pool_reason(readiness: PoolReadiness) -> &'static str {
 
 /// A batch pause stops before its next upstream call. Waiting here happens
 /// before the per-call timeout and before a pacer slot is consumed.
-async fn wait_while_paused(st: &AppState) {
+async fn wait_while_paused(st: &AppState) -> bool {
     loop {
-        let paused = st
-            .probe_status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paused;
+        let (paused, cancelled) = {
+            let s = st
+                .probe_status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.paused, s.cancel_requested)
+        };
+        if cancelled {
+            return true;
+        }
         if !paused {
-            return;
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -321,7 +329,10 @@ impl Transport for AppTransport {
     fn chat(&self, payload: Value) -> BoxFuture<'_, Result<Reply, NetError>> {
         Box::pin(async move {
             if self.track_status {
-                wait_while_paused(&self.st).await;
+                if wait_while_paused(&self.st).await {
+                    self.cancelled.store(true, Ordering::Relaxed);
+                    return Err(NetError { timeout: false });
+                }
             }
             let readiness = pool_readiness(&self.st);
             if readiness != PoolReadiness::Ready {
@@ -332,6 +343,20 @@ impl Transport for AppTransport {
             // not an upstream timeout. The live catalog and batch jobs share
             // this gate through `AppState`.
             let _started_at = self.st.probe_pacer.acquire().await;
+            if self.track_status {
+                let cancelled = {
+                    let s = self
+                        .st
+                        .probe_status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    s.cancel_requested
+                };
+                if cancelled {
+                    self.cancelled.store(true, Ordering::Relaxed);
+                    return Err(NetError { timeout: false });
+                }
+            }
             // Another key may have entered cooldown while this call waited for
             // its pacing slot. Re-check before touching the upstream.
             let readiness = pool_readiness(&self.st);
@@ -583,12 +608,22 @@ enum ProbeOneResult {
     /// The key pool or provider account was unavailable. Nothing was recorded,
     /// because the result says nothing about the model.
     Deferred(String),
+    /// The durable job was cancelled before this model completed.
+    Cancelled,
 }
 
 async fn probe_one(st: &Arc<AppState>, model: &str) -> Result<ProbeOneResult, String> {
     let t = AppTransport::new(st.clone(), PROBE_CALL_TIMEOUT, true);
     let now = clock::now();
     let report = probe_model(&t, model, &ProbeOptions::default(), now as u64).await;
+    let cancel_requested = st
+        .probe_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .cancel_requested;
+    if t.cancelled.load(Ordering::Relaxed) || cancel_requested {
+        return Ok(ProbeOneResult::Cancelled);
+    }
     if t.budget_blocked.load(Ordering::Relaxed) {
         let readiness = pool_readiness(st);
         let reason = if readiness == PoolReadiness::Ready {
@@ -652,6 +687,7 @@ pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Res
         s.current_step = "starting".to_string();
         s.current_call = 0;
         s.paused = false;
+        s.cancel_requested = false;
         s.pending_models.clear();
         s.last_error = None;
     }
@@ -665,6 +701,7 @@ pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Res
         s.current_model = None;
         s.current_step = "idle".to_string();
         s.current_call = 0;
+        s.cancel_requested = false;
         match &res {
             Ok(ProbeOneResult::Checked { passed, .. }) => {
                 s.completed = 1;
@@ -677,6 +714,9 @@ pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Res
             }
             Ok(ProbeOneResult::Deferred(reason)) => {
                 s.last_error = Some(reason.clone());
+            }
+            Ok(ProbeOneResult::Cancelled) => {
+                s.last_error = Some("cancelled before the check completed".to_string());
             }
             Err(error) => {
                 s.last_error = Some(error.clone());
@@ -703,6 +743,10 @@ pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Res
                 "ok": false,
                 "error": format!("Check deferred: {reason}. No result was recorded.")
             }),
+        ),
+        Ok(ProbeOneResult::Cancelled) => json_response(
+            409,
+            json!({"ok": false, "error": "Check was cancelled. No result was recorded."}),
         ),
         Err(msg) => json_response(503, json!({"ok": false, "error": msg})),
     }
@@ -731,7 +775,7 @@ async fn run_batch_job(st: Arc<AppState>) {
                 .probe_status
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !s.running || s.pending_models.is_empty() {
+            if !s.running || s.pending_models.is_empty() || s.cancel_requested {
                 None
             } else if s.paused {
                 s.current_step = "paused".to_string();
@@ -751,11 +795,16 @@ async fn run_batch_job(st: Arc<AppState>) {
         // Do not spend a model result while the whole pool is cooling, the
         // account is throttled, or no valid key exists.
         let ready = loop {
-            let paused = st
-                .probe_status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .paused;
+            let (paused, cancelled) = {
+                let s = st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (s.paused, s.cancel_requested || !s.running)
+            };
+            if cancelled {
+                break false;
+            }
             if paused {
                 let mut s = st
                     .probe_status
@@ -869,6 +918,7 @@ async fn run_batch_job(st: Arc<AppState>) {
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
+            Ok(ProbeOneResult::Cancelled) => break,
             Err(error) => {
                 let mut s = st
                     .probe_status
@@ -890,25 +940,36 @@ async fn run_batch_job(st: Arc<AppState>) {
             .probe_status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if s.running && s.pending_models.is_empty() {
+        let cancelled = s.cancel_requested && !s.pending_models.is_empty();
+        if s.running && (s.pending_models.is_empty() || cancelled) {
+            if cancelled {
+                s.pending_models.clear();
+            }
             s.running = false;
             s.paused = false;
+            s.cancel_requested = false;
             s.current_model = None;
             s.current_call = 0;
             s.current_step = "idle".to_string();
             s.last_run_epoch_s = Some(clock::now() as u64);
             s.save_job(&st.config_dir);
-            Some((s.passed, s.completed))
+            Some((s.passed, s.completed, cancelled))
         } else {
             s.current_step = "paused".to_string();
             s.save_job(&st.config_dir);
             None
         }
     };
-    if let Some((passed, completed)) = finished {
-        st.log(&format!(
-            "probe ({source}): finished {passed}/{total} passed ({completed} checked)"
-        ));
+    if let Some((passed, completed, cancelled)) = finished {
+        if cancelled {
+            st.log(&format!(
+                "probe ({source}): cancelled after {completed}/{total} checked"
+            ));
+        } else {
+            st.log(&format!(
+                "probe ({source}): finished {passed}/{total} passed ({completed} checked)"
+            ));
+        }
     }
 }
 
@@ -987,6 +1048,7 @@ pub async fn probe_batch(State(st): State<Arc<AppState>>, body: Bytes) -> Respon
         s.current_call = 0;
         s.last_error = None;
         s.paused = false;
+        s.cancel_requested = false;
         s.pending_models = requested.clone();
     }
 
@@ -997,6 +1059,30 @@ pub async fn probe_batch(State(st): State<Arc<AppState>>, body: Bytes) -> Respon
             .into_iter()
             .filter(|id| seen.insert(id.clone()))
             .collect();
+        let cancelled = {
+            let mut s = st
+                .probe_status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if s.running && s.source == "manual" && s.cancel_requested {
+                s.running = false;
+                s.paused = false;
+                s.cancel_requested = false;
+                s.pending_models.clear();
+                s.current_step = "idle".to_string();
+                s.last_error = Some("cancelled while fetching the model list".to_string());
+                s.save_job(&st.config_dir);
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            return json_response(
+                409,
+                json!({"ok": false, "error": "Probe job was cancelled."}),
+            );
+        }
         if unique.is_empty() {
             let mut s = st
                 .probe_status
@@ -1062,7 +1148,7 @@ pub async fn probe_pause(State(st): State<Arc<AppState>>, body: Bytes) -> Respon
         .probe_status
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !s.running || s.source == "single" {
+    if !s.running || s.source == "single" || s.cancel_requested {
         return json_response(
             409,
             json!({"ok": false, "error": "There is no batch or scheduled probe job to pause."}),
@@ -1077,6 +1163,28 @@ pub async fn probe_pause(State(st): State<Arc<AppState>>, body: Bytes) -> Respon
         "starting".to_string()
     };
     s.save_job(&st.config_dir);
+    let status = s.clone();
+    drop(s);
+    json_response(200, json!({"ok": true, "status": status}))
+}
+
+/// POST /api/probe/cancel: stop a durable job or single check before its next
+/// upstream call. Completed models remain recorded; pending models are discarded
+/// and probe_job.json is removed when the durable worker acknowledges.
+pub async fn probe_cancel(State(st): State<Arc<AppState>>) -> Response {
+    let mut s = st
+        .probe_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !s.running {
+        return json_response(
+            409,
+            json!({"ok": false, "error": "There is no running probe check to cancel."}),
+        );
+    }
+    s.cancel_requested = true;
+    s.paused = false;
+    s.current_step = "cancelling".to_string();
     let status = s.clone();
     drop(s);
     json_response(200, json!({"ok": true, "status": status}))
@@ -1216,13 +1324,35 @@ pub fn spawn_auto_prober(st: Arc<AppState>) {
                         s.current_call = 0;
                         s.last_error = None;
                         s.paused = false;
+                        s.cancel_requested = false;
                         s.pending_models.clear();
                         true
                     }
                 };
                 if reserved {
                     let models = fetch_api_ids(&st).await.unwrap_or_default();
-                    if models.is_empty() {
+                    let cancelled = {
+                        let mut s = st
+                            .probe_status
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if s.running && s.source == "scheduled" && s.cancel_requested {
+                            s.running = false;
+                            s.paused = false;
+                            s.cancel_requested = false;
+                            s.pending_models.clear();
+                            s.current_step = "idle".to_string();
+                            s.last_error =
+                                Some("cancelled while fetching the model list".to_string());
+                            s.save_job(&st.config_dir);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cancelled {
+                        st.log("probe (scheduled): cancelled while fetching the model list");
+                    } else if models.is_empty() {
                         st.log("probe (scheduled): could not fetch API model list; skipped");
                         let mut s = st
                             .probe_status
@@ -1603,6 +1733,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_single_check_discards_report_without_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keys.json"), r#"["nvapi-test-key-1"]"#).unwrap();
+        let built =
+            crate::app::build_with(dir.path(), 1919, false, data.path().to_path_buf()).unwrap();
+        {
+            let mut s = built
+                .state
+                .probe_status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.running = true;
+            s.source = "single".to_string();
+            s.cancel_requested = true;
+        }
+        let result = probe_one(&built.state, "vendor/model").await.unwrap();
+        assert!(matches!(result, ProbeOneResult::Cancelled));
+        assert!(ValidationStore::new(dir.path()).load().is_empty());
+        assert!(ProofStore::new(dir.path()).load(clock::now() as u64).is_empty());
+    }
+
+    #[tokio::test]
     async fn batch_reservation_is_atomic_and_deduplicates_models() {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
@@ -1631,6 +1784,23 @@ mod tests {
             vec!["vendor/one".to_string(), "vendor/two".to_string()]
         );
         assert!(dir.path().join(PROBE_JOB_FILE).exists());
+
+        let cancel = probe_cancel(State(built.state.clone())).await;
+        assert_eq!(cancel.status(), 200);
+        let status = built
+            .state
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(status.cancel_requested);
+        assert!(!status.paused);
+        let pause = probe_pause(
+            State(built.state.clone()),
+            Bytes::from(r#"{"paused":true}"#),
+        )
+        .await;
+        assert_eq!(pause.status(), 409);
     }
 
     #[tokio::test(start_paused = true)]

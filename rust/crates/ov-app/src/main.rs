@@ -303,7 +303,11 @@ async fn main() {
             print!("{HELP}");
         }
         Some("--version" | "-V" | "version") => {
-            println!("openvidia-rs {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "openvidia-rs {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                ov_app::webui::FORK_ID
+            );
         }
         Some("setup") => {
             let port = std::env::var("OPENVIDIA_PORT")

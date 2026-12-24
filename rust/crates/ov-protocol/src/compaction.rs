@@ -42,11 +42,46 @@ fn str_len(s: &str) -> usize {
         .sum::<usize>()
 }
 
-/// Rough token estimate: ~4 chars per token of the serialized list.
+fn str_weight(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c if c.is_ascii() => 1,
+            // CJK characters are commonly one token each (sometimes more),
+            // not one quarter. Weighting every non-ASCII scalar as one token
+            // is conservative for accented Latin and safe for Chinese.
+            _ => 4,
+        })
+        .sum()
+}
+
+fn py_dumps_weight(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => n.to_string().chars().count(),
+        Value::String(s) => str_weight(s),
+        Value::Array(a) => {
+            2 + a.iter().map(py_dumps_weight).sum::<usize>() + 2 * a.len().saturating_sub(1)
+        }
+        Value::Object(o) => {
+            2 + o
+                .iter()
+                .map(|(k, v)| str_weight(k) + 2 + py_dumps_weight(v))
+                .sum::<usize>()
+                + 2 * o.len().saturating_sub(1)
+        }
+    }
+}
+
+/// Conservative token estimate for the serialized list: ASCII costs about
+/// four characters per token, every non-ASCII scalar costs one token.
 pub fn estimate_tokens(messages: &[Value]) -> usize {
     let n = messages.len();
-    let inner: usize = messages.iter().map(py_dumps_len).sum();
-    (2 + inner + 2 * n.saturating_sub(1)) / 4
+    let inner: usize = messages.iter().map(py_dumps_weight).sum();
+    (2 + inner + 2 * n.saturating_sub(1)).div_ceil(4)
 }
 
 pub fn msg_tokens(m: &Value) -> usize {
@@ -247,8 +282,24 @@ mod tests {
     #[test]
     fn estimate_is_a_quarter_of_the_serialization() {
         let msgs = vec![m("user", "hi")];
-        assert_eq!(estimate_tokens(&msgs), 35 / 4);
+        assert_eq!(estimate_tokens(&msgs), 35usize.div_ceil(4));
         assert_eq!(estimate_tokens(&[]), 0);
+    }
+
+    #[test]
+    fn cjk_text_is_not_quartered_into_tokens() {
+        let chinese = "這是一段需要完整保留上下文與工具狀態的中文訊息".repeat(4);
+        let chars = chinese.chars().count();
+        let msgs = vec![m("user", &chinese)];
+        assert!(
+            estimate_tokens(&msgs) >= chars,
+            "{} Chinese characters must cost at least as many tokens, got {}",
+            chars,
+            estimate_tokens(&msgs)
+        );
+        // ASCII/schema overhead still uses the conservative four-char rule.
+        let ascii = vec![m("user", &"x".repeat(400))];
+        assert!(estimate_tokens(&ascii) < 130);
     }
 
     #[test]
