@@ -813,17 +813,6 @@ mod tests {
             live_catalog_settings(None, None),
             LiveCatalogSettings::default()
         );
-    }
-
-    #[test]
-    fn next_slot_aligns_to_six_hour_local_boundaries() {
-        // UTC+8 (28800s): 2026-01-01 14:30:00 local -> 18:00:00 local (3h30m = 12600s later)
-        let tz = 8 * 3600;
-        let now_utc = 1_767_249_000_u64; // 2026-01-01 06:30:00 UTC = 14:30:00 UTC+8
-        let next = next_slot_epoch_s(now_utc, tz);
-        assert_eq!(next - now_utc, 12_600);
-        assert_eq!((next as i64 + tz).rem_euclid(AUTO_SLOT_SECS), 0);
-    }
         let s = live_catalog_settings(Some("6"), Some("5"));
         assert_eq!(s.every, Duration::from_secs(6 * 3600));
         assert_eq!(s.max_models, 5);
@@ -834,6 +823,16 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn next_slot_aligns_to_six_hour_local_boundaries() {
+        // UTC+8 (28800s): 2026-01-01 14:30:00 local -> 18:00:00 local (3h30m = 12600s later)
+        let tz = 8 * 3600;
+        let now_utc = 1_767_249_000_u64; // 2026-01-01 06:30:00 UTC = 14:30:00 UTC+8
+        let next = next_slot_epoch_s(now_utc, tz);
+        assert_eq!(next - now_utc, 12_600);
+        assert_eq!((next as i64 + tz).rem_euclid(AUTO_SLOT_SECS), 0);
     }
 
     #[tokio::test(start_paused = true)]
