@@ -858,14 +858,15 @@ async fn run_batch_job(st: Arc<AppState>) {
                 }
             }
             Ok(ProbeOneResult::Deferred(reason)) => {
-                let mut s = st
-                    .probe_status
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                s.current_step = "waiting_pool".to_string();
-                s.last_error = Some(format!("{model}: {reason}"));
-                s.current_call = 0;
-                drop(s);
+                {
+                    let mut s = st
+                        .probe_status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    s.current_step = "waiting_pool".to_string();
+                    s.last_error = Some(format!("{model}: {reason}"));
+                    s.current_call = 0;
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             Err(error) => {
