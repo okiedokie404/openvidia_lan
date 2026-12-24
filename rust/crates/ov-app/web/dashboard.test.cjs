@@ -423,7 +423,10 @@ test('Tested tools requires fresh complete protocol evidence, not mere successfu
   ]
   d.run(`allModels = ${JSON.stringify(models)}`)
   assert.equal(d.run('modelFilter'), 'tested')
-  assert.equal(d.run('getFilteredModels().map(m => m.id).sort().join()'), 'vendor/opencode,vendor/tools')
+  // One cutoff/slow request is a degraded warning, not loss of fresh tool
+  // capability. Only an open circuit temporarily removes the proof.
+  assert.equal(d.run('getFilteredModels().map(m => m.id).sort().join()'), 'vendor/failing,vendor/opencode,vendor/tools')
+  assert.equal(d.run('validationState(allModels.find(m => m.id === "vendor/failing")).degraded'), true)
   assert.equal(d.run('validationState(allModels[0]).opencode'), false)
   assert.equal(d.run('validationState(allModels[1]).opencode'), true)
 })
@@ -569,7 +572,7 @@ test('Log events without valid timestamps explicitly show unknown time', () => {
 })
 
 
-test('Fresh tool proof recovers a model after historical failures once consecutive failures reset', () => {
+test('Fresh tool proof stays visible through a soft failure and drops only when the circuit opens', () => {
   const d = dashboard(async () => reply({}))
   const models = [
     {id:'vendor/recovered',validation:evidence(),health:{requests:100,failure_rate:.9,consecutive_failures:0,circuit_open:false}},
@@ -577,7 +580,83 @@ test('Fresh tool proof recovers a model after historical failures once consecuti
     {id:'vendor/open-circuit',validation:evidence(),health:{requests:100,failure_rate:.1,consecutive_failures:0,circuit_open:true}}
   ]
   d.run(`allModels = ${JSON.stringify(models)}`)
-  assert.equal(d.run('getFilteredModels().map(m => m.id).join()'), 'vendor/recovered')
+  assert.equal(d.run('getFilteredModels().map(m => m.id).sort().join()'), 'vendor/current-failure,vendor/recovered')
+  assert.equal(d.run('validationState(allModels[1]).degraded'), true)
   d.run('renderModelList()')
-  assert.equal(d.nodes.get('modelList').children[0].children.some(child => child.textContent === 'failing'), false)
+  assert.equal(d.nodes.get('modelList').children.some(row => row.children.some(child => child.textContent === 'failing')), false)
+})
+
+test('probe progress exposes the current stage, call number and pause control', () => {
+  const d = dashboard(async () => reply({}))
+  d.run("renderProbeStatus({running:true,source:'manual',paused:false,current_step:'tools',current_call:2,total:3,completed:1,passed:1,failed:0,current_model:'vendor/a',auto_enabled:false,tz_offset_secs:0})")
+  assert.match(d.nodes.get('probeProgressBar').textContent, /Tool call and result round trip · call 2/)
+  assert.equal(d.nodes.get('probePauseBtn').hidden, false)
+  assert.equal(d.nodes.get('probePauseBtn').textContent, 'Pause')
+
+  d.run("renderProbeStatus({...lastProbeStatus,paused:true,current_step:'paused',last_error:'account throttled'})")
+  assert.match(d.nodes.get('probeProgressBar').textContent, /Paused — account throttled/)
+  assert.equal(d.nodes.get('probePauseBtn').textContent, 'Resume')
+
+  d.run("renderProbeStatus({...lastProbeStatus,running:true,source:'single',paused:false})")
+  assert.equal(d.nodes.get('probePauseBtn').hidden, true)
+})
+
+test('capability panel reports measured facts without a composite score or rank', () => {
+  const d = dashboard(async () => reply({}))
+  const validation = evidence()
+  const models = [
+    {id:'vendor/b', health:null},
+    {id:'vendor/a', validation, health:{consecutive_failures:0,circuit_open:false}},
+  ]
+  const proofs = new Map([['vendor/a', {context_tokens:128000,vision:true}]])
+  const bench = new Map([['vendor/a', {quality:0.82,quality_when:new Date().toISOString()}]])
+  d.run(`allModels = ${JSON.stringify(models)}; proofsByModel = new Map(${JSON.stringify([...proofs])}); benchByModel = new Map(${JSON.stringify([...bench])}); renderRankings()`)
+  const rows = d.nodes.get('rankCapList').children
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].children[0].children[0].textContent, 'vendor/a')
+  assert.equal(rows[0].children[0].children[1].textContent, '5/5 recorded facts')
+  assert.match(rows[0].children[1].textContent, /Bench: 0\.82/)
+  assert.match(rows[0].children[1].textContent, /Context: 128k/)
+  assert.match(rows[0].children[1].textContent, /Vision: yes/)
+  assert.equal(rows[1].children[0].children[0].textContent, 'vendor/b')
+  assert.equal(rows[1].children[0].children[1].textContent, '0/5 recorded facts')
+  assert.match(d.run('renderRankings.toString()'), /No composite|facts/)
+  assert.doesNotMatch(d.run('renderRankings.toString()'), /q \* 50|Math\.log10\(ctx\)/)
+})
+
+test('speed panel uses completed live traffic rather than the tiny synthetic probe', () => {
+  const d = dashboard(async () => reply({}))
+  const models = [
+    {id:'vendor/live', health:{requests:12, p95_ttft_s:1.25, tokens_per_s:32.5, circuit_open:false, consecutive_failures:0}},
+    {id:'vendor/probe-only', health:null},
+  ]
+  const proofs = new Map([
+    ['vendor/live', {ttft_ms:80, tokens_per_s:999}],
+    ['vendor/probe-only', {ttft_ms:50, tokens_per_s:888}],
+  ])
+  d.run(`allModels = ${JSON.stringify(models)}; proofsByModel = new Map(${JSON.stringify([...proofs])}); benchByModel = new Map(); renderRankings()`)
+  const speedRows = d.nodes.get('rankSpeedList').children
+  assert.equal(speedRows.length, 1)
+  assert.match(speedRows[0].children[0].children[0].textContent, /vendor\/live/)
+  const measured = speedRows[0].children[0].children[1].textContent
+  assert.match(measured, /1\.25s TTFT/)
+  assert.match(measured, /32\.5 tok\/s E2E/)
+  assert.doesNotMatch(measured, /999|888/)
+  assert.match(speedRows[0].children[1].textContent, /Fast first token/)
+})
+
+test('a degraded live stream stays in Tested tools until the model circuit opens', () => {
+  const d = dashboard(async () => reply({}))
+  const models = [
+    {id:'vendor/streaming', validation:evidence(), health:{requests:5, success:4, consecutive_failures:1, circuit_open:false}},
+    {id:'vendor/slow', validation:evidence(), health:{requests:5, success:4, consecutive_failures:0, slow_streak:2, circuit_open:false}},
+    {id:'vendor/open', validation:evidence(), health:{requests:5, success:2, consecutive_failures:3, circuit_open:true}},
+  ]
+  d.run(`allModels = ${JSON.stringify(models)}`)
+  assert.equal(d.run('getFilteredModels().map(m => m.id).sort().join()'), 'vendor/slow,vendor/streaming')
+  assert.equal(d.run('validationState(allModels[0]).eligible'), true)
+  assert.equal(d.run('validationState(allModels[0]).degraded'), true)
+  assert.equal(d.run('validationState(allModels[1]).degraded'), true)
+  assert.equal(d.run('healthDegradedCount(allModels[1].health)'), 2)
+  assert.equal(d.run('validationState(allModels[2]).eligible'), false)
 })

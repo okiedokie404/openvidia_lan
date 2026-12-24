@@ -40,6 +40,10 @@ pub struct Reply {
 pub trait Transport: Send + Sync {
     /// POST one `chat/completions` payload for the model named inside it.
     fn chat(&self, payload: Value) -> BoxFuture<'_, Result<Reply, NetError>>;
+
+    /// Optional progress hook for a caller that surfaces the current stage.
+    /// In-process transports override it; test transports keep the default.
+    fn stage(&self, _name: &'static str) {}
 }
 
 /// Limits of one probe run.
@@ -538,10 +542,13 @@ async fn probe_vision(t: &dyn Transport, model: &str) -> Option<bool> {
 }
 
 fn speed(s: &Streamed) -> Option<f64> {
-    let tokens = s.sse.completion_tokens.unwrap_or(s.sse.chunks);
-    let ttft = s.ttft_ms?;
-    let span = s.elapsed_ms - ttft;
-    (tokens >= 2 && span > 0.0).then(|| tokens as f64 / (span / 1000.0))
+    // End-to-end rate from the provider's own final usage count. Do not use
+    // SSE chunk count as a token estimate, and do not divide by a decode-only
+    // window while the numerator still includes tokens delivered at TTFT.
+    // A synthetic probe is too short to represent generation throughput; the
+    // UI therefore uses real completed traffic for model-speed rankings.
+    let tokens = s.sse.completion_tokens?;
+    (tokens > 0 && s.elapsed_ms > 0.0).then(|| tokens as f64 / (s.elapsed_ms / 1000.0))
 }
 
 /// Run the probes for one model. `now` is the unix time stamped into the proof.
@@ -569,6 +576,7 @@ pub async fn probe_model(
         }
     };
 
+    t.stage("reply");
     if let Err(f) = stage_reply(t, model).await {
         proof.reply = Some(false);
         let class = f.class;
@@ -586,6 +594,7 @@ pub async fn probe_model(
         }
     };
 
+    t.stage("stream");
     match stage_stream(t, model).await {
         Ok(s) => {
             proof.streaming = Some(true);
@@ -600,6 +609,7 @@ pub async fn probe_model(
         }
     }
 
+    t.stage("tools");
     let (call_ok, tools) = stage_tools(t, model).await;
     outcome.tool_call = call_ok;
     match tools {
@@ -616,8 +626,11 @@ pub async fn probe_model(
     }
 
     if opts.extended {
+        t.stage("context");
         proof.context_tokens = climb_context(t, model, opts).await;
+        t.stage("output");
         proof.max_output_tokens = climb_output(t, model, opts).await;
+        t.stage("vision");
         proof.vision = probe_vision(t, model).await;
     }
     finish(ProbeClass::Passed, None, outcome, proof)
@@ -704,8 +717,10 @@ mod tests {
         assert_eq!(r.proof.tools, Some(true));
         assert_eq!(r.proof.vision, Some(true));
         assert_eq!(r.proof.ttft_ms, Some(200.0));
-        // 21 tokens in (1200 - 200) ms.
-        assert_eq!(r.proof.tokens_per_s, Some(21.0));
+        // 21 provider-reported tokens over the full 1200 ms wall time = 17.5/s.
+        // This is an end-to-end rate, not decode-only speed after TTFT.
+        let rate = r.proof.tokens_per_s.unwrap();
+        assert!((rate - 17.5).abs() < 1e-9, "unexpected end-to-end rate {rate}");
         assert_eq!(r.proof.context_tokens, Some(1234));
         assert_eq!(r.proof.max_output_tokens, Some(131_072));
     }

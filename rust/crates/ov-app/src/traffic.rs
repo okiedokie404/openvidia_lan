@@ -42,6 +42,15 @@ pub struct TrafficSample {
     pub completion_tokens: Option<u64>,
     pub outcome: Outcome,
     pub status: Option<u16>,
+    /// Provider stop reason (stop/length/tool_calls/...); never stores text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    /// Provider-reported hidden/thinking completion tokens when exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Number of assistant tool calls in this response, derived from indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_count: Option<u32>,
     /// The user agent the client sent, when it sent one: who is asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
@@ -168,9 +177,18 @@ impl TrafficStore {
                 let mut total: Vec<f64> = samples.iter().map(|sample| sample.total_s).collect();
                 let mut ttft_for_p50 = ttft.clone();
                 let complete = count(series, Outcome::Complete);
-                let tokens: u64 = samples.iter().filter_map(|sample| sample.completion_tokens).sum();
+                // Throughput is measured only on completed requests with a
+                // provider-reported completion-token count. It is deliberately
+                // end-to-end: tokens / full wall time, including queueing,
+                // prefill, reasoning and gaps. It is not decode-only tok/s.
+                let tokens: u64 = samples
+                    .iter()
+                    .filter(|sample| sample.outcome == Outcome::Complete)
+                    .filter_map(|sample| sample.completion_tokens)
+                    .sum();
                 let token_seconds: f64 = samples
                     .iter()
+                    .filter(|sample| sample.outcome == Outcome::Complete)
                     .filter(|sample| sample.completion_tokens.is_some())
                     .map(|sample| sample.total_s)
                     .sum();
@@ -183,12 +201,58 @@ impl TrafficStore {
                     .iter()
                     .filter(|sample| sample.outcome == Outcome::Complete)
                     .count();
+                let rated = samples
+                    .iter()
+                    .filter(|sample| sample.outcome != Outcome::ClientDisconnected)
+                    .count();
+                let recent_rated = recent
+                    .iter()
+                    .filter(|sample| sample.outcome != Outcome::ClientDisconnected)
+                    .count();
+                let reasoning_tokens: u64 = samples
+                    .iter()
+                    .filter(|sample| sample.outcome == Outcome::Complete)
+                    .filter_map(|sample| sample.reasoning_tokens)
+                    .sum();
+                let recent_reasoning_tokens: u64 = recent
+                    .iter()
+                    .filter(|sample| sample.outcome == Outcome::Complete)
+                    .filter_map(|sample| sample.reasoning_tokens)
+                    .sum();
+                let tool_calls: u64 = samples
+                    .iter()
+                    .filter_map(|sample| sample.tool_call_count)
+                    .map(u64::from)
+                    .sum();
+                let recent_tool_calls: u64 = recent
+                    .iter()
+                    .filter_map(|sample| sample.tool_call_count)
+                    .map(u64::from)
+                    .sum();
+                let tool_call_responses = samples
+                    .iter()
+                    .filter(|sample| sample.tool_call_count.is_some_and(|n| n > 0))
+                    .count();
+                let recent_tool_call_responses = recent
+                    .iter()
+                    .filter(|sample| sample.tool_call_count.is_some_and(|n| n > 0))
+                    .count();
+                let length_finishes = samples
+                    .iter()
+                    .filter(|sample| sample.finish_reason.as_deref() == Some("length"))
+                    .count();
+                let recent_length_finishes = recent
+                    .iter()
+                    .filter(|sample| sample.finish_reason.as_deref() == Some("length"))
+                    .count();
                 let recent_tokens: u64 = recent
                     .iter()
+                    .filter(|sample| sample.outcome == Outcome::Complete)
                     .filter_map(|sample| sample.completion_tokens)
                     .sum();
                 let recent_token_seconds: f64 = recent
                     .iter()
+                    .filter(|sample| sample.outcome == Outcome::Complete)
                     .filter(|sample| sample.completion_tokens.is_some())
                     .map(|sample| sample.total_s)
                     .sum();
@@ -201,21 +265,30 @@ impl TrafficStore {
                     "upstream_error": count(series, Outcome::UpstreamError),
                     "invalid_response": count(series, Outcome::InvalidResponse),
                     "client_disconnected": count(series, Outcome::ClientDisconnected),
-                    "reliability": if series.is_empty() { 0.0 } else { complete as f64 / series.len() as f64 },
+                    "reliability": if rated == 0 { 0.0 } else { complete as f64 / rated as f64 },
                     "ttft_p50_s": percentile(&mut ttft_for_p50, 0.50),
                     "ttft_p95_s": percentile(&mut ttft, 0.95),
                     "total_p50_s": percentile(&mut total, 0.50),
                     "completion_tokens": tokens,
+                    "reasoning_tokens": reasoning_tokens,
                     "tokens_per_s": (token_seconds > 0.0).then_some(tokens as f64 / token_seconds),
+                    "tokens_per_s_basis": "end_to_end_provider_completion_tokens_over_total_request_seconds",
+                    "tool_call_responses": tool_call_responses,
+                    "tool_calls": tool_calls,
+                    "length_finishes": length_finishes,
                     // The latest window reflects the current policy; the full window
                     // still carries the history for p95 and reliability.
                     "recent": {
                         "samples": recent.len(),
-                        "reliability": if recent.is_empty() { 0.0 } else { recent_complete as f64 / recent.len() as f64 },
+                        "reliability": if recent_rated == 0 { 0.0 } else { recent_complete as f64 / recent_rated as f64 },
                         "ttft_p50_s": percentile(&mut recent_ttft_for_p50, 0.50),
                         "ttft_p95_s": percentile(&mut recent_ttft, 0.95),
                         "total_p50_s": percentile(&mut recent_total, 0.50),
                         "tokens_per_s": (recent_token_seconds > 0.0).then_some(recent_tokens as f64 / recent_token_seconds),
+                        "reasoning_tokens": recent_reasoning_tokens,
+                        "tool_call_responses": recent_tool_call_responses,
+                        "tool_calls": recent_tool_calls,
+                        "length_finishes": recent_length_finishes,
                     },
                 })
             })
@@ -260,6 +333,9 @@ pub struct Observation {
     started: Instant,
     ttft_s: Option<f64>,
     completion_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    finish_reason: Option<String>,
+    tool_slots: u32,
     finished: bool,
 }
 
@@ -274,6 +350,9 @@ impl Observation {
             started: Instant::now(),
             ttft_s: None,
             completion_tokens: None,
+            reasoning_tokens: None,
+            finish_reason: None,
+            tool_slots: 0,
             finished: false,
         }
     }
@@ -305,6 +384,55 @@ impl Observation {
             .and_then(Value::as_u64);
         if tokens.is_some() {
             self.completion_tokens = tokens;
+        }
+        let reasoning = usage
+            .and_then(|u| {
+                u.get("completion_tokens_details")
+                    .and_then(|d| d.get("reasoning_tokens"))
+                    .or_else(|| {
+                        u.get("output_tokens_details")
+                            .and_then(|d| d.get("reasoning_tokens"))
+                    })
+                    .or_else(|| u.get("reasoning_tokens"))
+            })
+            .and_then(Value::as_u64);
+        if reasoning.is_some() {
+            self.reasoning_tokens = reasoning;
+        }
+        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+            return;
+        };
+        for choice in choices {
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
+                && !reason.is_empty()
+                && reason.len() <= 32
+                && reason
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                self.finish_reason = Some(reason.to_string());
+            }
+            if let Some(calls) = choice
+                .get("message")
+                .and_then(|m| m.get("tool_calls"))
+                .and_then(Value::as_array)
+            {
+                self.tool_slots = self.tool_slots.max(calls.len() as u32);
+            }
+            if let Some(calls) = choice
+                .get("delta")
+                .and_then(|d| d.get("tool_calls"))
+                .and_then(Value::as_array)
+            {
+                for (position, call) in calls.iter().enumerate() {
+                    let slot = call
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|i| u32::try_from(i).ok())
+                        .unwrap_or(position as u32);
+                    self.tool_slots = self.tool_slots.max(slot.saturating_add(1));
+                }
+            }
         }
     }
 
@@ -345,6 +473,9 @@ impl Observation {
             completion_tokens: self.completion_tokens,
             outcome,
             status,
+            finish_reason: self.finish_reason.clone(),
+            reasoning_tokens: self.reasoning_tokens,
+            tool_call_count: (self.tool_slots > 0).then_some(self.tool_slots),
             client: self.caller.user_agent.clone(),
             client_addr: self.caller.peer.map(|peer| peer.to_string()),
         });
@@ -376,6 +507,9 @@ mod tests {
             completion_tokens: Some(10),
             outcome,
             status: None,
+            finish_reason: None,
+            reasoning_tokens: None,
+            tool_call_count: None,
             client: None,
             client_addr: None,
         }
@@ -437,6 +571,78 @@ mod tests {
         assert_eq!(row["recent"]["total_p50_s"], 1.5);
         assert_eq!(row["recent"]["reliability"], 1.0);
         assert_eq!(row["recent"]["tokens_per_s"], json!(10.0 / 1.5));
+    }
+
+    #[test]
+    fn throughput_uses_provider_tokens_from_completed_requests_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrafficStore::load(dir.path());
+        // Complete: 10 provider tokens over 2.0 s wall time = 5 tok/s E2E.
+        store.record(sample("vendor/model", 1.0, Outcome::Complete));
+        // A failed attempt may carry partial usage; it must not inflate speed.
+        let mut failed = sample("vendor/model", 0.1, Outcome::UpstreamError);
+        failed.completion_tokens = Some(100);
+        failed.total_s = 1.0;
+        store.record(failed);
+        let snapshot = store.snapshot();
+        let row = &snapshot["models"][0];
+        assert_eq!(row["samples"], 2);
+        assert_eq!(row["completion_tokens"], 10);
+        assert_eq!(row["tokens_per_s"], json!(5.0));
+        assert_eq!(row["recent"]["tokens_per_s"], json!(5.0));
+        assert_eq!(
+            row["tokens_per_s_basis"],
+            "end_to_end_provider_completion_tokens_over_total_request_seconds"
+        );
+    }
+
+    #[test]
+    fn traffic_records_content_free_loop_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(TrafficStore::load(dir.path()));
+        let mut observation = Observation::new(&store, "openvidia", Caller::default());
+        observation.served("vendor/model", None, false);
+        observation.on_json(&json!({
+            "choices": [{"delta": {"content": "private repeated text"}}],
+            "usage": {
+                "completion_tokens": 20,
+                "completion_tokens_details": {"reasoning_tokens": 12}
+            }
+        }));
+        observation.on_json(&json!({
+            "choices": [{"delta": {"tool_calls": [{"index": 0}, {"index": 1}]}}]
+        }));
+        // The same tool slot arriving again is still one call, not two more.
+        observation.on_json(&json!({
+            "choices": [{"delta": {"tool_calls": [{"index": 1}]}, "finish_reason": "length"}]
+        }));
+        observation.complete();
+
+        let text = std::fs::read_to_string(dir.path().join("traffic.jsonl")).unwrap();
+        assert!(!text.contains("private repeated text"));
+        let sample: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(sample["finish_reason"], "length");
+        assert_eq!(sample["reasoning_tokens"], 12);
+        assert_eq!(sample["tool_call_count"], 2);
+        let row = &store.snapshot()["models"][0];
+        assert_eq!(row["length_finishes"], 1);
+        assert_eq!(row["reasoning_tokens"], 12);
+        assert_eq!(row["tool_calls"], 2);
+        assert_eq!(row["tool_call_responses"], 1);
+        assert_eq!(row["recent"]["length_finishes"], 1);
+    }
+
+    #[test]
+    fn client_disconnects_do_not_lower_snapshot_reliability() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrafficStore::load(dir.path());
+        store.record(sample("vendor/model", 0.4, Outcome::Complete));
+        store.record(sample("vendor/model", 0.2, Outcome::ClientDisconnected));
+        let row = &store.snapshot()["models"][0];
+        assert_eq!(row["samples"], 2);
+        assert_eq!(row["client_disconnected"], 1);
+        assert_eq!(row["reliability"], 1.0);
+        assert_eq!(row["recent"]["reliability"], 1.0);
     }
 
     #[test]

@@ -232,8 +232,13 @@ pub fn build_chat_payload(body: &Value, model: &str, vision: bool, ids: IdGen<'_
         .and_then(Value::as_str)
         .filter(|e| !e.is_empty())
         .or_else(|| body.get("reasoning_effort").and_then(Value::as_str));
-    if model == "moonshotai/kimi-k3.1-pro" {
+    let native_effort_model = model == "moonshotai/kimi-k3.1-pro"
+        || model.eq_ignore_ascii_case("nvidia/nemotron-3.5-super-vl-120b-a12b");
+    if native_effort_model {
         if let Some(effort) = effort {
+            // The app's model_options layer normalizes generic levels onto the
+            // model's native none/low/high enum. Never translate this model to
+            // enable_thinking here: its hosted endpoint accepts reasoning_effort.
             p.insert("reasoning_effort".into(), json!(effort));
         }
     } else {
@@ -645,6 +650,21 @@ mod tests {
         let p = build_chat_payload(&body, "moonshotai/kimi-k3.1-pro", false, &mut g);
         assert_eq!(p["reasoning_effort"], json!("medium"));
         assert!(p.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn super_vl_responses_effort_stays_native() {
+        let mut g = ids();
+        let body = json!({"input": "x", "reasoning": {"effort": "medium"}});
+        let p = build_chat_payload(
+            &body,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            false,
+            &mut g,
+        );
+        assert_eq!(p["reasoning_effort"], json!("medium"));
+        assert!(p.get("chat_template_kwargs").is_none());
+        assert!(p.get("temperature").is_none());
     }
 
     #[test]

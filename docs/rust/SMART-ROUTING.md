@@ -11,6 +11,18 @@ Step 3 runs on `/v1/chat/completions`, `/v1/messages`, `/v1/responses` and the
 Cloud Code adapter. It makes no model call and no network request: the same
 payload always gets the same key.
 
+### Session pinning
+
+An automatic-alias client can send `x-openvidia-session: <id>` (1–128 characters,
+letters/digits or `- _ . :`). The first request for that id + requested alias +
+`x-openvidia-agent` chooses normally and stores the served model in memory for
+two hours. Subsequent requests with the same session reuse that model, so a
+multi-turn coding session does not hop between models as its text grows or
+traffic ranking changes. Pins refresh on use, are capped at 1,024 entries, and
+are discarded immediately if that model's circuit opens. Explicit
+`provider/model` requests and `x-openvidia-route` are never pinned. A client that
+sends no session header keeps the original per-request behaviour.
+
 ## Route file
 
 `~/.config/openvidia/instradamento.json` is read once at startup. OpenVidia never
@@ -69,7 +81,10 @@ break ties between models the route already considers equivalent.
 Every completed client request appends one JSON line to
 `<data_dir>/traffic.jsonl` (rotated at 1 MB, one previous file kept). A line
 contains the requested and served model, provider, TTFT, total duration,
-`completion_tokens`, outcome and HTTP status. `requested_model` is what the
+`completion_tokens`, outcome and HTTP status. Optional content-free diagnostics
+record the provider `finish_reason`, `reasoning_tokens` when reported, and the
+number of assistant `tool_call_count` slots. No prompt, response text or tool
+arguments are stored. `requested_model` is what the
 client sent (an alias such as `openvidia` or `claude-sonnet-4-5`, or an explicit
 id); `served_model` is the model that actually answered. It never contains
 prompts, response text, headers, keys or the control token.
@@ -87,7 +102,12 @@ Outcomes:
 
 `GET /ops/traffic` (control token required) returns per-model sample counts,
 success and error counts, TTFT p50 and p95, total p50, summed completion tokens
-and tokens per second. Each row also carries a `recent` object for the last 20
+and tokens per second. Rows also expose summed `reasoning_tokens`,
+`tool_call_responses`, `tool_calls` and `length_finishes` so a degenerate long
+completion can be distinguished from many short tool turns without retaining
+content. Reliability excludes `client_disconnected` samples from both numerator
+and denominator because a client closing its own connection is not a model
+failure. Each row also carries a `recent` object for the last 20
 samples, the same window routing uses, so a client that shows the tab reflects a
 policy change quickly instead of waiting for 256 samples to roll over. The
 in-memory window holds the last 256 samples per model; the API does not re-read
@@ -109,7 +129,10 @@ evidence.
 TTFT is measured from the proxy receiving the request to the first non-comment
 SSE frame. For non-streaming responses it is not recorded. Chat streams ask the
 upstream for the final `stream_options.include_usage` chunk when the client has
-not chosen, so completion tokens and tokens/s cover streaming traffic too.
+not chosen, so completion tokens and E2E tokens/s cover streaming traffic too.
+Throughput uses provider-reported completion tokens on completed requests
+divided by full request wall time; it includes queueing, prefill, reasoning and
+inter-chunk gaps and is not decode-only tok/s.
 
 ## Thinking and effort per model
 
@@ -117,7 +140,9 @@ The two controls are resolved for the model actually served:
 
 1. an explicit `per_model` entry;
 2. the shipped policy: Kimi K3.1 native `max`, GLM-5.3 Flash native `low`,
-   Inkling native `none`, `nvidia/*` and `poolside/*` thinking off;
+   Inkling native `none`; Super VL keeps its hosted high-reasoning default and
+   maps explicit levels to native `none/low/high`; the other `nvidia/*` and
+   `poolside/*` models use thinking off;
 3. the global value, which applies only to models without a policy.
 
 GLM-5.3 no longer reads `enable_thinking`; its template only has

@@ -503,7 +503,9 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/model-proofs", get(crate::prober::model_proofs_get))
         .route("/api/probe/status", get(crate::prober::probe_status_get))
         .route("/api/probe/batch", post(crate::prober::probe_batch))
+        .route("/api/probe/pause", post(crate::prober::probe_pause))
         .route("/api/probe/auto", post(crate::prober::probe_auto_set))
+        .route("/api/probe/timezone", post(crate::prober::probe_timezone_sync))
         .route("/api/logs/stream", get(logs_stream))
 }
 

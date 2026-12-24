@@ -6,6 +6,7 @@
 //! never goes through automatic classification. `x-openvidia-agent` filters entries.
 
 use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 
@@ -15,6 +16,9 @@ use serde_json::{Value, json};
 
 pub const ROUTE_HEADER: &str = "x-openvidia-route";
 pub const AGENT_HEADER: &str = "x-openvidia-agent";
+pub const SESSION_HEADER: &str = "x-openvidia-session";
+const PIN_TTL: Duration = Duration::from_secs(2 * 3600);
+const MAX_PINS: usize = 1024;
 const TEXT_LIMIT: usize = 65_536;
 const LONG_REQUEST: usize = 12_000;
 
@@ -184,6 +188,63 @@ fn automatic_alias(model: &str) -> bool {
         || model.starts_with("gpt-")
 }
 
+fn session_id(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        })
+}
+
+fn session_key(session: &str, requested: &str, agent: Option<&str>) -> String {
+    format!("{session}\0{requested}\0{}", agent.unwrap_or_default())
+}
+
+fn pinned_model(st: &AppState, key: &str) -> Option<String> {
+    let now = Instant::now();
+    let mut pins = st.route_pins.lock().unwrap_or_else(PoisonError::into_inner);
+    pins.retain(|_, (_, used)| {
+        now.checked_duration_since(*used)
+            .is_some_and(|age| age < PIN_TTL)
+    });
+    let Some((model, _)) = pins.get(key).cloned() else {
+        return None;
+    };
+    if st.pool.is_model_circuit_open(&model) {
+        pins.remove(key);
+        return None;
+    }
+    if let Some((_, used)) = pins.get_mut(key) {
+        *used = now;
+    }
+    Some(model)
+}
+
+fn pin_model(st: &AppState, key: &str, model: &str) {
+    let now = Instant::now();
+    let mut pins = st.route_pins.lock().unwrap_or_else(PoisonError::into_inner);
+    pins.retain(|_, (_, used)| {
+        now.checked_duration_since(*used)
+            .is_some_and(|age| age < PIN_TTL)
+    });
+    if !pins.contains_key(key)
+        && pins.len() >= MAX_PINS
+        && let Some(oldest) = pins
+            .iter()
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(key, _)| key.clone())
+    {
+        pins.remove(&oldest);
+    }
+    pins.insert(key.to_string(), (model.to_string(), now));
+}
+
 /// `Ok(Some(model))` when a route picks a model, `Ok(None)` to keep the request as is,
 /// `Err` (503 with `Retry-After`) when the route has no usable model and no
 /// equal-or-stronger one: never a weaker model in silence.
@@ -200,15 +261,32 @@ pub fn choose(
         .and_then(|body| body.get("model"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let agent = headers.get(AGENT_HEADER).and_then(|v| v.to_str().ok());
+    let pin_key = if explicit.is_none() && automatic_alias(requested) {
+        session_id(headers).map(|session| session_key(session, requested, agent))
+    } else {
+        None
+    };
+    if let Some(key) = &pin_key
+        && let Some(model) = pinned_model(st, key)
+    {
+        return Ok(Some(model));
+    }
     let automatic = if explicit.is_none() && automatic_alias(requested) {
         body.and_then(automatic_key)
     } else {
         None
     };
     let Some(key) = explicit.or(automatic) else {
+        if let Some(pin_key) = &pin_key {
+            let model = st.default_model();
+            if !model.is_empty() && !st.pool.is_model_circuit_open(&model) {
+                pin_model(st, pin_key, &model);
+                return Ok(Some(model));
+            }
+        }
         return Ok(None);
     };
-    let agent = headers.get(AGENT_HEADER).and_then(|v| v.to_str().ok());
     let routing = st.routing.lock().unwrap_or_else(PoisonError::into_inner);
     let rules = Rules {
         // Proof of capability is not stored yet: a model counts as usable while its circuit is closed.
@@ -217,15 +295,22 @@ pub fn choose(
         equal_or_stronger: &|_| None,
         retry_after_s: 15,
     };
-    match routing.select(&key, agent, &rules) {
+    let selected = match routing.select(&key, agent, &rules) {
         Selection::Model(m) | Selection::Fallback(m) => Ok(Some(m)),
         Selection::NoRoute => Ok(None),
         Selection::Unavailable { retry_after_s } => Err(Failure {
             status: 503,
             body: json!({"error": format!("no model with a valid proof for route {key}; retry in {retry_after_s} seconds")}),
             retry_after: Some(retry_after_s),
+            deferred: true,
         }),
+    };
+    if let Ok(Some(model)) = &selected
+        && let Some(pin_key) = &pin_key
+    {
+        pin_model(st, pin_key, model);
     }
+    selected
 }
 
 #[cfg(test)]
@@ -268,5 +353,45 @@ mod tests {
         assert!(automatic_alias("claude-sonnet-4-5"));
         assert!(automatic_alias("gpt-5"));
         assert!(!automatic_alias("vendor/model"));
+    }
+
+    #[test]
+    fn session_header_is_bounded_and_pins_until_the_model_circuit_opens() {
+        let mut headers = HeaderMap::new();
+        headers.insert(SESSION_HEADER, "agent-42.session:a".parse().unwrap());
+        assert_eq!(session_id(&headers), Some("agent-42.session:a"));
+        headers.insert(SESSION_HEADER, "contains spaces".parse().unwrap());
+        assert_eq!(session_id(&headers), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keys.json"), r#"["nvapi-test-key-1"]"#).unwrap();
+        let built =
+            crate::app::build_with(dir.path(), 1919, false, data.path().to_path_buf()).unwrap();
+        let key = session_key("agent-42", "openvidia", Some("codex"));
+        pin_model(&built.state, &key, "vendor/pinned");
+        assert_eq!(
+            pinned_model(&built.state, &key).as_deref(),
+            Some("vendor/pinned")
+        );
+        // A different session is independent.
+        assert_eq!(
+            pinned_model(
+                &built.state,
+                &session_key("agent-43", "openvidia", Some("codex"))
+            ),
+            None
+        );
+        use ov_rotation::engine::{KeyPool, ModelResult};
+        for _ in 0..3 {
+            built.state.pool.record_model_result(
+                "vendor/pinned",
+                ModelResult {
+                    status: 500,
+                    ..ModelResult::default()
+                },
+            );
+        }
+        assert_eq!(pinned_model(&built.state, &key), None);
     }
 }

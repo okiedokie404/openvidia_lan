@@ -142,17 +142,33 @@ const I18N = {
     catalog_info: 'Tested tools requires fresh streaming and tool-result checks.',
     models_help: 'Choose a model here, then select openvidia/openvidia in your client. Check tools verifies streaming, tool calls, context, output, vision, and speed.',
     select_all: 'Select all', check_selected: 'Check selected', check_all: 'Check all (slow)',
+    pause_job: 'Pause', resume_job: 'Resume', pause_probe_tip: 'Pause before the next upstream call; completed models stay saved.',
+    checking: 'Checking…', tools_passed: 'Tools passed', tool_check_failed: 'Tool check failed',
+    probe_fetching: 'Fetching the model catalog', probe_waiting_pool: 'Waiting for usable keys',
+    probe_starting: 'Preparing the next model', probe_queued: 'Queued to resume', probe_finished: 'Finishing the job',
+    probe_reply: 'Basic reply check', probe_stream: 'Streaming check', probe_tools: 'Tool call and result round trip',
+    probe_context: 'Context window check', probe_output: 'Maximum output check', probe_vision: 'Vision check',
+    probe_pacing: 'Cooldown between models', probe_generic: 'Running model checks',
+    probe_paused: 'Paused', probe_call: 'call', probe_wait_hint: 'The job will continue when usable keys return.',
+    job_paused_toast: 'Probe job paused', job_resumed_toast: 'Probe job resumed',
     auto_probe: 'Auto-check every 6h (00/06/12/18)',
-    auto_probe_tip: 'Runs a slow one-by-one check across all catalog models at 00:00, 06:00, 12:00, and 18:00 local time without exceeding the 28 RPM limit.',
-    rank_speed_title: 'Response Performance Ranking',
-    rank_speed_desc: 'Ordered by measured TTFT, tok/s, and reliability.',
-    rank_cap_title: 'Overall Capability Ranking',
-    rank_cap_desc: 'Ordered by tool support, Daily bench quality, context, and stability.',
+    auto_probe_tip: 'Runs a slow one-by-one check across all catalog models at 00:00, 06:00, 12:00, and 18:00 local time. Probe calls are spaced at least 2.5 seconds apart, below the 28 RPM limit.',
+    rank_speed_title: 'Live Traffic Performance',
+    rank_speed_desc: 'Live traffic only: circuit state, TTFT, then end-to-end tok/s (provider completion tokens ÷ full request time).',
+    rank_cap_title: 'Measured Capability Evidence',
+    rank_cap_desc: 'Side-by-side facts only. No composite score; missing or stale evidence is labelled.',
+    evidence_tools: 'Tools', evidence_bench: 'Bench', evidence_context: 'Context', evidence_vision: 'Vision',
+    evidence_stability: 'Stability', evidence_not_measured: 'not measured', evidence_stale: 'stale',
+    evidence_yes: 'yes', evidence_no: 'no', evidence_stable: 'stable', evidence_unstable: 'unstable',
+    evidence_no_live: 'no live data', evidence_facts: 'recorded facts',
     check_tools: 'Check tools',
     check_tools_tip: 'Run streaming, tool-call, context, output, vision, and speed checks; uses provider quota.',
-    rank_empty_speed: 'No speed measurements yet. Run Check tools on a model or send traffic.',
+    rank_empty_speed: 'No completed live traffic with timing data yet. Synthetic tool checks do not rank model speed.',
     rank_empty_cap: 'No models loaded yet.',
     quality_unmeasured: 'quality not measured',
+    tools_not_tested: 'Tools not tested', tools_failed: 'Latest tool check failed', tools_incomplete: 'Tool check incomplete',
+    tools_expired: 'Tool check expired', tools_circuit_open: 'Circuit open · temporarily excluded',
+    evidence_degraded: 'degraded', explain_degraded: 'Recent traffic was slow or interrupted — temporarily degraded; fresh tool evidence is kept until the circuit opens.',
     explain_down: 'Circuit open or failing recently — switch to another model for now.',
     explain_tool_failed: 'Latest tool check failed — avoid for tool-calling agents.',
     explain_fast: 'Fast first token and steady speed — great for interactive coding & chat.',
@@ -169,17 +185,33 @@ const I18N = {
     catalog_info: '「已測工具」需要近期通過串流與工具呼叫完整驗證。',
     models_help: '在此選擇模型後，於客戶端選用 openvidia/openvidia。檢查工具會實測串流、工具呼叫、上下文上限、最大輸出、讀圖與速度。',
     select_all: '全選目前清單', check_selected: '批次測試已選', check_all: '全模型慢速輪詢',
+    pause_job: '暫停', resume_job: '繼續', pause_probe_tip: '在下一次上游呼叫前暫停；已完成的模型會保留。',
+    checking: '檢查中…', tools_passed: '工具檢查通過', tool_check_failed: '工具檢查失敗',
+    probe_fetching: '正在取得模型目錄', probe_waiting_pool: '正在等待可用的 Key',
+    probe_starting: '準備下一個模型', probe_queued: '已排隊，等待繼續', probe_finished: '正在結束工作',
+    probe_reply: '基本回覆檢查', probe_stream: '串流檢查', probe_tools: '工具呼叫與結果往返',
+    probe_context: '上下文長度檢查', probe_output: '最大輸出檢查', probe_vision: '視覺能力檢查',
+    probe_pacing: '模型之間冷卻', probe_generic: '正在執行模型檢查',
+    probe_paused: '已暫停', probe_call: '次請求', probe_wait_hint: '可用 Key 恢復後會自動繼續。',
+    job_paused_toast: '批次檢查已暫停', job_resumed_toast: '批次檢查已繼續',
     auto_probe: '每 6 小時自動檢測 (00/06/12/18)',
-    auto_probe_tip: '於當地時間 00:00、06:00、12:00、18:00 逐一慢速輪詢所有模型，遵守 28 RPM 上限不打爆額度。',
-    rank_speed_title: '目前響應表現排序',
-    rank_speed_desc: '依實測 TTFT（首字延遲）、tok/s（生成速度）與穩定度排序。',
-    rank_cap_title: '綜合能力排序',
-    rank_cap_desc: '依工具支援、每日品質基準（Bench）、上下文容量與穩定度綜合排序。',
+    auto_probe_tip: '於當地時間 00:00、06:00、12:00、18:00 逐一慢速輪詢所有模型。每次探針請求至少間隔 2.5 秒，維持在 28 RPM 上限以下。',
+    rank_speed_title: '即時流量表現',
+    rank_speed_desc: '只用真實流量：先看電路狀態，再看 TTFT，最後看端到端 tok/s（供應商回報的 completion tokens ÷ 完整請求時間）。',
+    rank_cap_title: '實測能力證據',
+    rank_cap_desc: '並列呈現實測事實，不計算綜合分數；缺漏或過期資料會明確標示。',
+    evidence_tools: '工具', evidence_bench: '品質基準', evidence_context: '上下文', evidence_vision: '視覺',
+    evidence_stability: '穩定度', evidence_not_measured: '未測', evidence_stale: '已過期',
+    evidence_yes: '有', evidence_no: '無', evidence_stable: '穩定', evidence_unstable: '不穩',
+    evidence_no_live: '尚無即時資料', evidence_facts: '項已記錄事實',
     check_tools: '檢查工具',
     check_tools_tip: '實測串流、工具呼叫、上下文、最大輸出、讀圖與速度（會消耗少許 API 額度）。',
-    rank_empty_speed: '尚無速度實測數據，請先執行「檢查工具」或送出幾次請求。',
+    rank_empty_speed: '尚無完成且含計時資料的真實流量；人工工具探針不拿來排模型速度。',
     rank_empty_cap: '尚未載入模型清單。',
     quality_unmeasured: '未測品質',
+    tools_not_tested: '工具尚未檢查', tools_failed: '最新工具檢查失敗', tools_incomplete: '工具檢查不完整',
+    tools_expired: '工具檢查已過期', tools_circuit_open: '電路開啟 · 暫時排除',
+    evidence_degraded: '降級', explain_degraded: '近期流量偏慢或中斷，目前暫時降級；工具證據仍保留，直到電路開啟才排除。',
     explain_down: '目前熔斷中或連續失敗，建議暫時改用其他模型。',
     explain_tool_failed: '最新工具驗證未通過，不建議用於需要 Tool Calling 的 Coding Agent。',
     explain_fast: '首字快且生成流暢，適合日常寫程式與即時對話。',
@@ -518,22 +550,31 @@ function modelMark(m) {
   return mark
 }
 
+function healthDegradedCount(h) {
+  if (!h) return 0
+  return (Number(h.consecutive_failures) || 0) + (Number(h.slow_streak) || 0)
+}
+
 function validationState(model) {
   const evidence = model.validation
-  if (!evidence || typeof evidence !== 'object') return { eligible: false, kind: '', label: 'Tools not tested', detail: 'Use Check tools for streaming and a tool-result round trip.' }
+  if (!evidence || typeof evidence !== 'object') return { eligible: false, kind: '', label: t('tools_not_tested'), detail: 'Use Check tools for streaming and a tool-result round trip.' }
   const tested = Date.parse(evidence.tested_at)
   const expires = Date.parse(evidence.expires_at)
   const now = Date.now()
   const fresh = Number.isFinite(tested) && Number.isFinite(expires) && tested <= now && expires > now && expires > tested
   const checksPassed = evidence.stream === true && evidence.tool_call === true && evidence.tool_result === true
-  const unhealthy = model.health?.circuit_open || model.health?.consecutive_failures > 0
+  // Capability evidence is separate from transient traffic health. A single
+  // slow/cut-off stream is a warning, not proof that tools stopped working.
+  // Only an open circuit removes a fresh capability proof from Tested tools.
+  const unhealthy = Boolean(model.health?.circuit_open)
+  const degraded = !unhealthy && healthDegradedCount(model.health) > 0
   const recorded = Number.isFinite(tested) ? `Checked ${new Date(tested).toLocaleString()}` : 'Check time unavailable'
   const reason = typeof evidence.reason === 'string' ? evidence.reason.replaceAll('_', ' ') : ''
-  if (evidence.status === 'failed') return { eligible: false, kind: 'failed', label: 'Latest tool check failed', detail: `${recorded}${reason ? ': ' + reason : ''}. Run Check tools again.` }
-  if (evidence.status !== 'passed' || !checksPassed) return { eligible: false, kind: 'warn', label: 'Tool check incomplete', detail: `${recorded}. Streaming, tool call and tool result must all pass.` }
-  if (!fresh) return { eligible: false, kind: 'warn', label: 'Tool check expired', detail: `${recorded}. Run Check tools to refresh the evidence.` }
-  if (unhealthy) return { eligible: false, kind: 'failed', label: 'Currently failing', detail: `${recorded}; recent traffic reports failures. Run Check tools before relying on this model.` }
-  return { eligible: true, kind: 'passed', label: 'Tools passed', detail: `${recorded}; valid until ${new Date(expires).toLocaleString()}. Streaming, tool call and tool result passed; this is not a coding-quality benchmark.`, opencode: evidence.opencode === true }
+  if (evidence.status === 'failed') return { eligible: false, kind: 'failed', label: t('tools_failed'), detail: `${recorded}${reason ? ': ' + reason : ''}. Run Check tools again.` }
+  if (evidence.status !== 'passed' || !checksPassed) return { eligible: false, kind: 'warn', label: t('tools_incomplete'), detail: `${recorded}. Streaming, tool call and tool result must all pass.` }
+  if (!fresh) return { eligible: false, kind: 'warn', label: t('tools_expired'), detail: `${recorded}. Run Check tools to refresh the evidence.` }
+  if (unhealthy) return { eligible: false, kind: 'failed', label: t('tools_circuit_open'), detail: `${recorded}; the model circuit is open after repeated failures. Capability evidence remains saved and Tested tools returns when the circuit recovers.` }
+  return { eligible: true, degraded, kind: 'passed', label: t('tools_passed'), detail: `${recorded}; valid until ${new Date(expires).toLocaleString()}. Streaming, tool call and tool result passed; this is not a coding-quality benchmark.${degraded ? ' Recent traffic is degraded; capability evidence remains valid until the circuit opens.' : ''}`, opencode: evidence.opencode === true }
 }
 function getFilteredModels() {
   let list
@@ -640,29 +681,34 @@ async function testModel(id, btn) {
 
 async function validateModel(id, button) {
   button.disabled = true
-  button.textContent = 'Checking…'
+  button.textContent = t('checking')
   try {
     const result = await api('POST', '/api/validate-model', { model: id })
     if (!result.validation || typeof result.validation !== 'object') throw new Error('Server did not return tool-check evidence')
     const model = allModels.find(m => m.id === id)
     if (model && result.validation) model.validation = result.validation
     const state = validationState(model || { validation: result.validation })
-    toast(state.eligible ? `Tools passed: ${id}` : `${state.label}: ${id}`, state.eligible ? 'ok' : 'warn')
+    toast(state.eligible ? `${t('tools_passed')}: ${id}` : `${state.label}: ${id}`, state.eligible ? 'ok' : 'warn')
     renderModelList(); renderCatalogStatus()
-  } catch (e) { toast(`Tool check failed: ${e.message}`, 'error') }
+  } catch (e) { toast(`${t('tool_check_failed')}: ${e.message}`, 'error') }
   finally {
     button.disabled = false
-    button.textContent = 'Check tools'
+    button.textContent = t('check_tools')
     await fetchModels()
   }
 }
 
 function explainModel(m, proof, bench) {
   const h = m.health
-  if (h && (h.circuit_open || h.consecutive_failures > 0)) return t('explain_down')
+  if (h && h.circuit_open) return t('explain_down')
   if (m.validation && m.validation.status === 'failed') return t('explain_tool_failed')
-  const ttftS = proof && Number.isFinite(proof.ttft_ms) ? proof.ttft_ms / 1000 : (h && Number.isFinite(h.p95_ttft_s) ? h.p95_ttft_s : (h && Number.isFinite(h.median_ttft) ? h.median_ttft : null))
-  const tps = proof && Number.isFinite(proof.tokens_per_s) ? proof.tokens_per_s : (h && Number.isFinite(h.tokens_per_s) ? h.tokens_per_s : null)
+  if (h && healthDegradedCount(h) > 0) return t('explain_degraded')
+  // Prefer real traffic. A synthetic proof may provide a rough first-reply
+  // hint when there is no traffic yet, but never supplies model tok/s.
+  const ttftS = h && Number.isFinite(h.p95_ttft_s) ? h.p95_ttft_s
+    : (h && Number.isFinite(h.median_ttft) ? h.median_ttft
+      : (proof && Number.isFinite(proof.ttft_ms) ? proof.ttft_ms / 1000 : null))
+  const tps = h && Number.isFinite(h.tokens_per_s) ? h.tokens_per_s : null
   if (ttftS !== null && ttftS > 8) return t('explain_slow')
   if (ttftS !== null && ttftS <= 2.5 && (tps === null || tps >= 30)) return t('explain_fast')
   if ((proof && proof.tools === true) || (bench && Number.isFinite(bench.quality))) return t('explain_steady')
@@ -768,15 +814,14 @@ function renderModelList() {
       } else {
         hb.className = 'health-badge'
         const ttft = Number.isFinite(h.p95_ttft_s) ? `${h.p95_ttft_s}s p95` : (Number.isFinite(h.median_ttft) ? `${h.median_ttft}s TTFT` : '')
-        const tps = Number.isFinite(h.tokens_per_s) ? `${h.tokens_per_s.toFixed(0)} tok/s` : ''
+        const tps = Number.isFinite(h.tokens_per_s) ? `${h.tokens_per_s.toFixed(1)} tok/s E2E` : ''
         hb.textContent = [ttft, tps].filter(Boolean).join(' · ') || `${h.requests} req`
       }
       info.appendChild(hb)
     }
     if (proof) {
       const bits = []
-      if (Number.isFinite(proof.ttft_ms)) bits.push(`TTFT ${(proof.ttft_ms / 1000).toFixed(2)}s`)
-      if (Number.isFinite(proof.tokens_per_s)) bits.push(`${proof.tokens_per_s.toFixed(0)} tok/s`)
+      if (Number.isFinite(proof.ttft_ms)) bits.push(`probe TTFT ${(proof.ttft_ms / 1000).toFixed(2)}s`)
       if (Number.isFinite(proof.context_tokens)) bits.push(`ctx ${formatTokens(proof.context_tokens)}`)
       if (Number.isFinite(proof.max_output_tokens)) bits.push(`out ${formatTokens(proof.max_output_tokens)}`)
       if (proof.vision === true) bits.push('Vision')
@@ -804,7 +849,7 @@ function renderModelList() {
       const h = m.health
       let cls = '', label = ''
       if (h.circuit_open) { cls = 'health-bad'; label = 'down' }
-      else if (h.consecutive_failures > 0) { cls = 'health-bad'; label = 'failing' }
+      else if (healthDegradedCount(h) > 0) { cls = 'health-slow'; label = lang === 'zh' ? `降級 ×${healthDegradedCount(h)}` : `degraded ×${healthDegradedCount(h)}` }
       else if (h.median_ttft > 5 && h.requests >= 4) { cls = 'health-slow'; label = `slow ${Math.round(h.median_ttft)}s` }
       if (cls) {
         const hb = document.createElement('span')
@@ -1229,15 +1274,15 @@ function renderHealth(list) {
     const detail = document.createElement('span'); detail.className = 'browser-date'
     const ttft = Number.isFinite(h.median_ttft) ? ` · median TTFT ${h.median_ttft}s` : ''
     const p95 = Number.isFinite(h.p95_ttft_s) ? ` · p95 TTFT ${h.p95_ttft_s}s` : ''
-    const tps = Number.isFinite(h.tokens_per_s) ? ` · ${h.tokens_per_s.toFixed(1)} tok/s` : ''
+    const tps = Number.isFinite(h.tokens_per_s) ? ' · ' + h.tokens_per_s.toFixed(1) + ' tok/s E2E' : ''
     detail.textContent = `${h.requests} req · ${h.success || 0} ok · ${Math.round((h.failure_rate || 0) * 100)}% fail${ttft}${p95}${tps}`
-    detail.title = `gateway timeouts ${h.gateway_timeouts || 0}; rate limits ${h.rate_limited || 0}; too slow ${h.too_slow || 0}`
+    detail.title = `gateway timeouts ${h.gateway_timeouts || 0}; rate limits ${h.rate_limited || 0}; too slow ${h.too_slow || 0}; slow streak ${h.slow_streak || 0}; hard failures ${h.consecutive_failures || 0}`
     info.appendChild(detail)
     if (h.circuit_open) {
       const badge = document.createElement('span'); badge.className = 'health-badge health-bad'; badge.textContent = 'circuit open'
       info.appendChild(badge)
-    } else if (h.consecutive_failures > 0) {
-      const badge = document.createElement('span'); badge.className = 'health-badge health-bad'; badge.textContent = 'failing'
+    } else if (healthDegradedCount(h) > 0) {
+      const badge = document.createElement('span'); badge.className = 'health-badge health-slow'; badge.textContent = lang === 'zh' ? '降級' : 'degraded'
       info.appendChild(badge)
     }
     item.appendChild(info)
@@ -1360,7 +1405,16 @@ function renderProbeStatus(st) {
   const bar = $('probeProgressBar')
   const autoChk = $('autoProbeToggle')
   const nextEl = $('autoProbeNext')
+  const pauseBtn = $('probePauseBtn')
   if (autoChk) autoChk.checked = Boolean(st && st.auto_enabled)
+  if (pauseBtn) {
+    const canPause = Boolean(st && st.running && st.source !== 'single')
+    pauseBtn.hidden = !canPause
+    if (canPause) {
+      pauseBtn.textContent = st.paused ? t('resume_job') : t('pause_job')
+      pauseBtn.title = t('pause_probe_tip')
+    }
+  }
   if (nextEl) {
     if (st && st.auto_enabled && Number.isFinite(st.next_run_epoch_s)) {
       const when = new Date(st.next_run_epoch_s * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -1377,20 +1431,52 @@ function renderProbeStatus(st) {
   }
   bar.classList.remove('hidden')
   const cur = st.current_model || '…'
-  const stepText = st.current_step === 'pacing'
-    ? (lang === 'zh' ? '間隔冷卻中（遵守 28 RPM）' : 'pacing cooldown (28 RPM cap)')
-    : (lang === 'zh' ? '正在執行 7 項探針（串流 / 工具 / 上下文 / 速度）' : 'running 7 probes (stream / tools / ctx / speed)')
-  bar.textContent = lang === 'zh'
-    ? `進度 ${st.completed}/${st.total}（成功 ${st.passed} · 失敗 ${st.failed}）— ${cur}：${stepText}`
-    : `Progress ${st.completed}/${st.total} (${st.passed} passed · ${st.failed} failed) — ${cur}: ${stepText}`
+  const stepKeys = {
+    fetching: 'probe_fetching', waiting_pool: 'probe_waiting_pool', starting: 'probe_starting',
+    queued: 'probe_queued', finishing: 'probe_finished', reply: 'probe_reply', stream: 'probe_stream',
+    tools: 'probe_tools', context: 'probe_context', output: 'probe_output', vision: 'probe_vision',
+    pacing: 'probe_pacing', paused: 'probe_paused',
+  }
+  let stepText = t(stepKeys[st.current_step] || 'probe_generic')
+  if (st.paused) {
+    stepText = t('probe_paused')
+  } else if (Number.isFinite(st.current_call) && st.current_call > 0) {
+    stepText += ` · ${t('probe_call')} ${st.current_call}`
+  }
+  if (!st.paused && st.current_step === 'waiting_pool' && st.last_error) stepText += ` — ${st.last_error}`
+  if (st.paused && st.last_error) stepText += ` — ${st.last_error}`
+  bar.textContent = st.total > 0
+    ? (lang === 'zh'
+      ? `進度 ${st.completed}/${st.total}（成功 ${st.passed} · 失敗 ${st.failed}）— ${cur}：${stepText}`
+      : `Progress ${st.completed}/${st.total} (${st.passed} passed · ${st.failed} failed) — ${cur}: ${stepText}`)
+    : stepText
 }
 
 let _wasProbing = false
+let _tzSyncBusy = false
+function localTimezoneInfo() {
+  let name = ''
+  try { name = Intl.DateTimeFormat().resolvedOptions().timeZone || '' } catch (_) {}
+  return { offsetMin: -new Date().getTimezoneOffset(), name }
+}
+async function syncTimezoneIfNeeded(st) {
+  if (!st || !st.auto_enabled || _tzSyncBusy) return
+  const { offsetMin, name } = localTimezoneInfo()
+  if (st.tz_offset_secs === offsetMin * 60 && (!name || st.tz_name === name)) return
+  _tzSyncBusy = true
+  try {
+    const r = await api('POST', '/api/probe/timezone', { tz_offset_min: offsetMin, tz_name: name || undefined })
+    if (r && r.status) renderProbeStatus(r.status)
+  } catch (_) {} finally {
+    _tzSyncBusy = false
+  }
+}
 async function pollProbeStatus() {
   try {
     const res = await api('GET', '/api/probe/status')
     if (!res || !res.status) return
     renderProbeStatus(res.status)
+    await syncTimezoneIfNeeded(res.status)
     if (_wasProbing && !res.status.running) {
       await Promise.all([fetchModels(), pollProofs(), pollHealth()])
     }
@@ -1412,14 +1498,16 @@ function renderRankings() {
   const speedRows = models.map(m => {
     const p = proofsByModel.get(m.id)
     const h = m.health || {}
-    const ttft = p && Number.isFinite(p.ttft_ms) ? p.ttft_ms / 1000
-      : (Number.isFinite(h.p95_ttft_s) ? h.p95_ttft_s : (Number.isFinite(h.median_ttft) ? h.median_ttft : null))
-    const tps = p && Number.isFinite(p.tokens_per_s) ? p.tokens_per_s
-      : (Number.isFinite(h.tokens_per_s) ? h.tokens_per_s : null)
-    const down = Boolean(h.circuit_open || h.consecutive_failures > 0)
-    return { m, ttft, tps, down, p }
+    // Only timing learned from real traffic participates in this panel.
+    const ttft = Number.isFinite(h.p95_ttft_s) ? h.p95_ttft_s
+      : (Number.isFinite(h.median_ttft) ? h.median_ttft : null)
+    const tps = Number.isFinite(h.tokens_per_s) ? h.tokens_per_s : null
+    const down = Boolean(h.circuit_open)
+    const degraded = !down && healthDegradedCount(h) > 0
+    return { m, ttft, tps, down, degraded, p }
   }).filter(r => r.ttft !== null || r.tps !== null)
     .sort((a, b) => Number(a.down) - Number(b.down)
+      || Number(a.degraded) - Number(b.degraded)
       || ((a.ttft ?? 999) - (b.ttft ?? 999))
       || ((b.tps ?? 0) - (a.tps ?? 0)))
 
@@ -1429,9 +1517,10 @@ function renderRankings() {
     const top = document.createElement('div'); top.className = 'rank-item-top'
     const left = document.createElement('span'); left.textContent = `#${idx + 1} ${r.m.id}`
     const right = document.createElement('span')
-    right.textContent = r.down ? (lang === 'zh' ? '熔斷/異常' : 'down') : [
-      r.ttft !== null ? `${r.ttft.toFixed(2)}s TTFT` : '',
-      r.tps !== null ? `${r.tps.toFixed(0)} tok/s` : '',
+    right.textContent = r.down ? (lang === 'zh' ? '電路開啟' : 'circuit open') : [
+      r.ttft !== null ? r.ttft.toFixed(2) + 's TTFT' : '',
+      r.tps !== null ? r.tps.toFixed(1) + ' tok/s E2E' : '',
+      r.degraded ? (lang === 'zh' ? '降級' : 'degraded') : '',
     ].filter(Boolean).join(' · ')
     top.appendChild(left); top.appendChild(right)
     const meta = document.createElement('div'); meta.className = 'rank-item-meta'
@@ -1445,26 +1534,34 @@ function renderRankings() {
     const p = proofsByModel.get(m.id)
     const b = benchByModel.get(m.id)
     const ev = validationState(m)
-    const down = Boolean(m.health && (m.health.circuit_open || m.health.consecutive_failures > 0))
+    const down = Boolean(m.health && m.health.circuit_open)
+    const degraded = !down && healthDegradedCount(m.health) > 0
     const q = b && Number.isFinite(b.quality) ? b.quality : null
-    const ctx = p && Number.isFinite(p.context_tokens) ? p.context_tokens : 0
-    const score = (ev.eligible ? 100 : 0) + (q !== null ? q * 50 : 0) + (ctx > 0 ? Math.log10(ctx) * 3 : 0) + (p && p.vision ? 5 : 0) - (down ? 120 : 0)
-    return { m, p, b, ev, q, down, score }
-  }).sort((a, b) => b.score - a.score || a.m.id.localeCompare(b.m.id))
+    return { m, p, b, ev, q, down, degraded }
+  }).sort((a, b) => a.m.id.localeCompare(b.m.id))
 
   capBox.innerHTML = ''
-  capRows.slice(0, 20).forEach((r, idx) => {
+  capRows.forEach(r => {
     const el = document.createElement('div'); el.className = 'rank-item'
     const top = document.createElement('div'); top.className = 'rank-item-top'
-    const left = document.createElement('span'); left.textContent = `#${idx + 1} ${r.m.id}`
+    const left = document.createElement('span'); left.textContent = r.m.id
     const right = document.createElement('span')
-    right.textContent = r.q !== null ? `bench ${r.q.toFixed(2)}` : t('quality_unmeasured')
+    const ctxKnown = Boolean(r.p && Number.isFinite(r.p.context_tokens) && r.p.context_tokens > 0)
+    const visionKnown = Boolean(r.p && typeof r.p.vision === 'boolean')
+    const benchKnown = r.q !== null
+    const benchAt = r.b && r.b.quality_when ? Date.parse(r.b.quality_when) : NaN
+    const benchStale = benchKnown && Number.isFinite(benchAt) && Date.now() - benchAt > 24 * 3600 * 1000
+    const healthKnown = Boolean(r.m.health && (Number.isFinite(r.m.health.consecutive_failures) || typeof r.m.health.circuit_open === 'boolean'))
+    const toolsKnown = Boolean(r.m.validation && typeof r.m.validation === 'object')
+    const facts = [toolsKnown, benchKnown, ctxKnown, visionKnown, healthKnown].filter(Boolean).length
+    right.textContent = facts + '/5 ' + t('evidence_facts')
     top.appendChild(left); top.appendChild(right)
     const meta = document.createElement('div'); meta.className = 'rank-item-meta'
-    const parts = [r.ev.eligible ? (lang === 'zh' ? '工具通過' : 'tools ok') : r.ev.label]
-    if (r.p && Number.isFinite(r.p.context_tokens)) parts.push(`ctx ${formatTokens(r.p.context_tokens)}`)
-    if (r.p && r.p.vision) parts.push('Vision')
-    if (r.down) parts.push(lang === 'zh' ? '不穩' : 'unstable')
+    const parts = [r.ev.eligible ? t('tools_passed') : r.ev.label]
+    parts.push(t('evidence_bench') + ': ' + (benchKnown ? r.q.toFixed(2) + (benchStale ? ' (' + t('evidence_stale') + ')' : '') : t('evidence_not_measured')))
+    parts.push(t('evidence_context') + ': ' + (ctxKnown ? formatTokens(r.p.context_tokens) : t('evidence_not_measured')))
+    parts.push(t('evidence_vision') + ': ' + (visionKnown ? (r.p.vision ? t('evidence_yes') : t('evidence_no')) : t('evidence_not_measured')))
+    parts.push(t('evidence_stability') + ': ' + (healthKnown ? (r.down ? t('evidence_unstable') : (r.degraded ? t('evidence_degraded') : t('evidence_stable'))) : t('evidence_no_live')))
     meta.textContent = parts.join(' · ')
     el.appendChild(top); el.appendChild(meta)
     el.onclick = () => setModel(r.m.id)
@@ -1503,13 +1600,31 @@ if (batchAllBtn) {
     } catch (e) { toast(e.message, 'error') }
   })
 }
+const probePauseBtn = $('probePauseBtn')
+if (probePauseBtn) {
+  probePauseBtn.addEventListener('click', async () => {
+    const nextPaused = !(lastProbeStatus && lastProbeStatus.paused)
+    probePauseBtn.disabled = true
+    try {
+      const r = await api('POST', '/api/probe/pause', { paused: nextPaused })
+      if (r && r.status) renderProbeStatus(r.status)
+      toast(nextPaused ? t('job_paused_toast') : t('job_resumed_toast'), 'ok')
+    } catch (e) {
+      toast(e.message, 'error')
+    } finally {
+      probePauseBtn.disabled = false
+    }
+  })
+}
 const autoToggle = $('autoProbeToggle')
 if (autoToggle) {
   autoToggle.addEventListener('change', async () => {
     try {
+      const zone = localTimezoneInfo()
       const r = await api('POST', '/api/probe/auto', {
         enabled: autoToggle.checked,
-        tz_offset_min: -new Date().getTimezoneOffset(),
+        tz_offset_min: zone.offsetMin,
+        tz_name: zone.name || undefined,
       })
       if (r && r.status) renderProbeStatus(r.status)
       toast(autoToggle.checked

@@ -244,6 +244,7 @@ shipped model policy, then the global value for models without a policy:
 | `moonshotai/kimi-k3.1-pro` | native `reasoning_effort: max` |
 | `z-ai/glm-5.3-flash` | native `reasoning_effort: low` |
 | `thinkingmachines/inkling-2-small` | native `reasoning_effort: none` (thinking off) |
+| `nvidia/nemotron-3.5-super-vl-120b-a12b` | keep hosted default (reasoning high, temperature 1.0 / top_p 0.95); map explicit levels to native `reasoning_effort: none/low/high` |
 | `nvidia/*`, `poolside/*` | thinking off (fast first token) |
 | everything else | the model default |
 

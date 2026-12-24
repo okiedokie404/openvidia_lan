@@ -273,6 +273,30 @@ mod tests {
     }
 
     #[test]
+    fn parallel_tool_results_move_together_at_a_compaction_boundary() {
+        let rest = vec![
+            m("user", "inspect"),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "read_a", "arguments": "{}"}},
+                    {"id": "b", "type": "function", "function": {"name": "read_b", "arguments": "{}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "a", "content": "result a"}),
+            json!({"role": "tool", "tool_call_id": "b", "content": "result b"}),
+            m("assistant", "combined answer"),
+        ];
+        // Any cut that would land on a tool result advances past the whole
+        // parallel group, so the remainder never begins with an orphan.
+        assert_eq!(safe_cut(&rest, 2), 4);
+        assert_eq!(safe_cut(&rest, 3), 4);
+        assert_eq!(safe_cut(&rest, 1), 1);
+        assert_eq!(role(&rest[safe_cut(&rest, 2)]), Some("assistant"));
+    }
+
+    #[test]
     fn trim_respects_the_budget_and_keeps_a_real_suffix() {
         let sys = vec![m("system", "rules")];
         let mut rest = vec![m("user", "first")];

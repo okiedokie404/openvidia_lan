@@ -46,6 +46,8 @@ pub struct AppState {
     pub port: u16,
     pub active_model: Mutex<String>,
     pub routing: Mutex<Routing>,
+    /// Opt-in alias pins keyed by x-openvidia-session + alias + agent.
+    pub route_pins: Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
     pub traffic: Arc<crate::traffic::TrafficStore>,
     pub running: AtomicBool,
     pub requests: AtomicU64,
@@ -62,6 +64,8 @@ pub struct AppState {
     pub probe_lock: tokio::sync::Mutex<()>,
     /// Live progress and 6-hour schedule state for batch/auto model probing.
     pub probe_status: Mutex<crate::prober::ProbeStatus>,
+    /// Shared rate gate for every upstream request made by the model prober.
+    pub probe_pacer: crate::prober::ProbePacer,
     /// Summarising compaction: rolling cache and background jobs.
     pub compactor: crate::compact::Compactor,
     pub restart_requested: AtomicBool,
@@ -200,6 +204,7 @@ pub fn try_acquire_slot(
                 "limit": limit
             }),
             retry_after: Some(5),
+            deferred: true,
         });
     }
     Ok(Some(InFlightPermit {
@@ -277,6 +282,9 @@ pub struct Failure {
     pub status: u16,
     pub body: Value,
     pub retry_after: Option<u64>,
+    /// True when the proxy or the whole key pool could not attempt the
+    /// request. Model probes must not save this as a model failure.
+    pub deferred: bool,
 }
 
 impl Failure {
@@ -285,6 +293,14 @@ impl Failure {
             status,
             body: json!({"error": msg.into()}),
             retry_after: None,
+            deferred: false,
+        }
+    }
+
+    fn global(status: u16, msg: impl Into<String>) -> Self {
+        Self {
+            deferred: true,
+            ..Self::new(status, msg)
         }
     }
 }
@@ -421,7 +437,7 @@ async fn forward_inner(
             f.permit = permit.take();
             return Ok(f);
         }
-        return Err(Failure::new(503, "no valid keys available"));
+        return Err(Failure::global(503, "no valid keys available"));
     }
 
     if !model.is_empty() && st.pool.is_model_circuit_open(&model) {
@@ -464,6 +480,7 @@ async fn forward_inner(
                 status: 503,
                 body: json!({"error": circuit_message(&model, retry, refused)}),
                 retry_after: Some(retry),
+                deferred: false,
             });
         }
     }
@@ -594,6 +611,7 @@ async fn forward_inner(
             status: if last_status == 0 { 400 } else { last_status },
             body: json!({"error": error_message(&outcome, "request rejected"), "last_upstream_status": last_status}),
             retry_after: None,
+            deferred: false,
         });
     }
     // A 404 leaves the request valid and only says this provider does not serve the
@@ -667,6 +685,7 @@ async fn forward_inner(
             status: 503,
             body: json!({"error": queue_message(&model), "last_upstream_status": 503}),
             retry_after: Some(QUEUE_RETRY_AFTER_S),
+            deferred: false,
         });
     }
     if st.pool.is_pool_throttled() {
@@ -677,6 +696,7 @@ async fn forward_inner(
                 "last_upstream_status": 429
             }),
             retry_after: Some(15),
+            deferred: true,
         });
     }
     let mut msg = String::from("all keys exhausted");
@@ -686,10 +706,12 @@ async fn forward_inner(
             msg.push_str(" (circuit open — will auto-failover on next request)");
         }
     }
+    let (live, valid) = st.pool.count_live();
     Err(Failure {
         status: last_status,
         body: json!({"error": error_message(&outcome, &msg), "last_upstream_status": last_status}),
         retry_after: None,
+        deferred: valid == 0 || live == 0 || st.pool.is_pool_throttled(),
     })
 }
 
@@ -928,8 +950,9 @@ mod tests {
         record_final_model_failure(&pool, "vendor/m", &outcome);
         let health = pool.model_health();
         let (_, h) = &health[0];
-        assert_eq!(h["consecutive_failures"], json!(1));
+        assert_eq!(h["consecutive_failures"], json!(0));
         assert_eq!(h["too_slow"], json!(1));
+        assert_eq!(h["slow_streak"], json!(1));
         assert_eq!(h["gateway_timeouts"], json!(0));
     }
 

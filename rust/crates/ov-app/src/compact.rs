@@ -533,7 +533,8 @@ async fn summarize(
 ) -> Result<String, SummaryError> {
     let system = "You are a conversation history compressor. Produce a concise but dense \
         summary that preserves decisions, facts, file modifications and their paths, the \
-        current state of the task, and important values/parameters. No preambles — return \
+        current state of the task, completed and pending tool calls with their results, \
+        and important values/parameters. No preambles — return \
         only the summary.";
     let mut user = String::new();
     if let Some(p) = prev.filter(|p| !p.is_empty()) {

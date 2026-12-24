@@ -5,7 +5,9 @@
 //! Port of `webui.py:411-530` (availability check) and `proxy_app.py:476-514` (tool check),
 //! with the network prober of `ov-probe` behind both.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -16,6 +18,7 @@ use ov_probe::clock;
 use ov_probe::driver::{ProofStore, cycle_options, run_cycle};
 use ov_probe::net::{BoxFuture, NetError, ProbeOptions, Reply, Transport, probe_model};
 use ov_probe::validation::{ValidationStore, is_valid_model_id};
+use ov_rotation::engine::KeyPool;
 use serde_json::{Value, json};
 
 use crate::forward::{AppState, Request, forward};
@@ -28,15 +31,37 @@ pub const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(45);
 pub const PROBE_CALL_TIMEOUT: Duration = Duration::from_secs(90);
 /// The whole tool check (`proxy_app.py`: `probe(local, model, 60)`).
 pub const VALIDATE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Slow-polling pause between models so batch/scheduled probes stay well below 28 RPM.
+/// Minimum spacing between starts of consecutive upstream probe calls.
+///
+/// The prober makes up to 13 calls for one model, so spacing models alone does
+/// not bound the request rate. At 2.5 seconds, probe calls average at most 24
+/// per minute, below `ov_rotation::ladder::MAX_RPM` (28).
+pub const PROBE_REQUEST_INTERVAL: Duration = Duration::from_millis(2_500);
+/// Extra pause after each model, on top of the per-request pacing.
 pub const PROBE_PACE_DELAY: Duration = Duration::from_secs(4);
 const AUTO_PROBE_FILE: &str = "auto_probe.json";
+const PROBE_JOB_FILE: &str = "probe_job.json";
 const AUTO_SLOT_SECS: i64 = 6 * 3600;
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct AutoProbeConfig {
     enabled: bool,
     tz_offset_secs: i64,
+    #[serde(default)]
+    tz_name: Option<String>,
+}
+
+/// Durable remainder of one manual or scheduled batch. `remaining[0]` is
+/// retried after a restart if the process stopped while it was in flight.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedProbeJob {
+    source: String,
+    remaining: Vec<String>,
+    total: usize,
+    completed: usize,
+    passed: usize,
+    failed: usize,
+    paused: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -50,10 +75,17 @@ pub struct ProbeStatus {
     pub current_model: Option<String>,
     pub current_step: String,
     pub last_error: Option<String>,
+    /// Current probe stage (`reply`, `stream`, `tools`, ...), call counter and pause state.
+    pub current_call: usize,
+    pub paused: bool,
     pub auto_enabled: bool,
     pub tz_offset_secs: i64,
+    pub tz_name: Option<String>,
     pub last_run_epoch_s: Option<u64>,
     pub next_run_epoch_s: Option<u64>,
+    /// Remaining model IDs of the active durable job. Not sent to the browser.
+    #[serde(skip_serializing)]
+    pub pending_models: Vec<String>,
 }
 
 /// Next local 6-hour wall-clock slot (`00:00`, `06:00`, `12:00`, `18:00`) as UTC epoch seconds.
@@ -70,22 +102,39 @@ impl ProbeStatus {
             .and_then(|s| serde_json::from_str::<AutoProbeConfig>(&s).ok())
             .unwrap_or_default();
         let now = clock::now() as u64;
-        Self {
+        let mut status = Self {
             source: "idle".to_string(),
             current_step: "idle".to_string(),
             auto_enabled: cfg.enabled,
             tz_offset_secs: cfg.tz_offset_secs,
+            tz_name: cfg.tz_name,
             next_run_epoch_s: cfg
                 .enabled
                 .then(|| next_slot_epoch_s(now, cfg.tz_offset_secs)),
             ..Self::default()
+        };
+        if let Ok(text) = std::fs::read_to_string(config_dir.join(PROBE_JOB_FILE))
+            && let Ok(job) = serde_json::from_str::<PersistedProbeJob>(&text)
+            && !job.remaining.is_empty()
+        {
+            status.running = true;
+            status.source = job.source;
+            status.total = job.total;
+            status.completed = job.completed;
+            status.passed = job.passed;
+            status.failed = job.failed;
+            status.paused = job.paused;
+            status.pending_models = job.remaining;
+            status.current_step = if job.paused { "paused" } else { "queued" }.to_string();
         }
+        status
     }
 
     fn save_config(&self, config_dir: &std::path::Path) {
         let cfg = AutoProbeConfig {
             enabled: self.auto_enabled,
             tz_offset_secs: self.tz_offset_secs,
+            tz_name: self.tz_name.clone(),
         };
         if let Ok(text) = serde_json::to_string_pretty(&cfg) {
             let _ = ov_config_core::atomic_write::atomic_write(
@@ -95,11 +144,155 @@ impl ProbeStatus {
             );
         }
     }
+
+    /// Persist the unfinished part of a batch. A paused job survives a restart;
+    /// a completed or single-model check removes the file.
+    fn save_job(&self, config_dir: &std::path::Path) {
+        let path = config_dir.join(PROBE_JOB_FILE);
+        if self.running && self.source != "single" && !self.pending_models.is_empty() {
+            let job = PersistedProbeJob {
+                source: self.source.clone(),
+                remaining: self.pending_models.clone(),
+                total: self.total,
+                completed: self.completed,
+                passed: self.passed,
+                failed: self.failed,
+                paused: self.paused,
+            };
+            if let Ok(text) = serde_json::to_string_pretty(&job) {
+                let _ = ov_config_core::atomic_write::atomic_write(&path, &text, 0o600);
+            }
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Consume a due automatic slot. A busy scheduler skips the slot instead
+    /// of firing immediately when the current job ends. Returns whether this
+    /// tick should start a scheduled run.
+    fn claim_due_run(&mut self, now_epoch_s: u64, busy: bool) -> bool {
+        if !self.auto_enabled {
+            return false;
+        }
+        let Some(due) = self.next_run_epoch_s else {
+            self.next_run_epoch_s = Some(next_slot_epoch_s(now_epoch_s, self.tz_offset_secs));
+            return false;
+        };
+        if now_epoch_s < due {
+            return false;
+        }
+        self.next_run_epoch_s = Some(next_slot_epoch_s(now_epoch_s, self.tz_offset_secs));
+        !busy
+    }
+
+    /// A run that crossed one or more wall-clock slots skips them; the next
+    /// automatic run must fall on a boundary strictly after completion.
+    fn finish_scheduled_run(&mut self, now_epoch_s: u64) {
+        if self.auto_enabled {
+            self.next_run_epoch_s = Some(next_slot_epoch_s(now_epoch_s, self.tz_offset_secs));
+        }
+    }
 }
 
 pub struct AppTransport {
     pub st: Arc<AppState>,
     pub timeout: Duration,
+    track_status: bool,
+    budget_blocked: AtomicBool,
+}
+
+impl AppTransport {
+    fn new(st: Arc<AppState>, timeout: Duration, track_status: bool) -> Self {
+        Self {
+            st,
+            timeout,
+            track_status,
+            budget_blocked: AtomicBool::new(false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolReadiness {
+    Ready,
+    Cooling,
+    Throttled,
+    NoUsableKeys,
+}
+
+fn pool_readiness(st: &AppState) -> PoolReadiness {
+    let (live, valid) = st.pool.count_live();
+    if valid == 0 {
+        PoolReadiness::NoUsableKeys
+    } else if st.pool.is_pool_throttled() {
+        PoolReadiness::Throttled
+    } else if live == 0 {
+        PoolReadiness::Cooling
+    } else {
+        PoolReadiness::Ready
+    }
+}
+
+fn pool_reason(readiness: PoolReadiness) -> &'static str {
+    match readiness {
+        PoolReadiness::Ready => "key pool ready",
+        PoolReadiness::Cooling => "all keys are cooling down or at their RPM ceiling",
+        PoolReadiness::Throttled => "the provider account is throttled",
+        PoolReadiness::NoUsableKeys => "no valid API keys are available",
+    }
+}
+
+/// A batch pause stops before its next upstream call. Waiting here happens
+/// before the per-call timeout and before a pacer slot is consumed.
+async fn wait_while_paused(st: &AppState) {
+    loop {
+        let paused = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paused;
+        if !paused {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Serialises upstream probe calls and spaces their start times.
+///
+/// One instance lives in `AppState`, so manual validation, a batch job and the
+/// optional live-catalog cycle share the same budget. The mutex is held while
+/// waiting so concurrent callers reserve consecutive slots instead of waking
+/// together.
+#[derive(Debug)]
+pub struct ProbePacer {
+    next_start: tokio::sync::Mutex<tokio::time::Instant>,
+}
+
+impl Default for ProbePacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProbePacer {
+    pub fn new() -> Self {
+        Self {
+            next_start: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+        }
+    }
+
+    /// Wait for this caller's slot and return the instant the call may start.
+    pub(crate) async fn acquire(&self) -> tokio::time::Instant {
+        let mut next_start = self.next_start.lock().await;
+        let now = tokio::time::Instant::now();
+        if *next_start > now {
+            tokio::time::sleep_until(*next_start).await;
+        }
+        let started = tokio::time::Instant::now();
+        *next_start = started + PROBE_REQUEST_INTERVAL;
+        started
+    }
 }
 
 /// One chunk of a probe body, or a network error. A failed read must never become an
@@ -110,8 +303,52 @@ fn body_chunk<T, E>(chunk: Result<Option<T>, E>) -> Result<Option<T>, NetError> 
 }
 
 impl Transport for AppTransport {
+    fn stage(&self, name: &'static str) {
+        if !self.track_status {
+            return;
+        }
+        let mut s = self
+            .st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.running {
+            s.current_step = name.to_string();
+            s.current_call = 0;
+        }
+    }
+
     fn chat(&self, payload: Value) -> BoxFuture<'_, Result<Reply, NetError>> {
         Box::pin(async move {
+            if self.track_status {
+                wait_while_paused(&self.st).await;
+            }
+            let readiness = pool_readiness(&self.st);
+            if readiness != PoolReadiness::Ready {
+                self.budget_blocked.store(true, Ordering::Relaxed);
+                return Err(NetError { timeout: false });
+            }
+            // Pace before starting the request timeout: waiting for quota is
+            // not an upstream timeout. The live catalog and batch jobs share
+            // this gate through `AppState`.
+            let _started_at = self.st.probe_pacer.acquire().await;
+            // Another key may have entered cooldown while this call waited for
+            // its pacing slot. Re-check before touching the upstream.
+            let readiness = pool_readiness(&self.st);
+            if readiness != PoolReadiness::Ready {
+                self.budget_blocked.store(true, Ordering::Relaxed);
+                return Err(NetError { timeout: false });
+            }
+            if self.track_status {
+                let mut s = self
+                    .st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if s.running {
+                    s.current_call += 1;
+                }
+            }
             let started = Instant::now();
             let headers = HeaderMap::new();
             let call = async {
@@ -132,6 +369,12 @@ impl Transport for AppTransport {
                 let f = match res {
                     Ok(f) => f,
                     Err(fail) => {
+                        // A pool/account failure belongs to the key pool, not
+                        // to the model being probed. probe_one checks this flag
+                        // and discards the report instead of recording it.
+                        if fail.deferred || pool_readiness(&self.st) != PoolReadiness::Ready {
+                            self.budget_blocked.store(true, Ordering::Relaxed);
+                        }
                         return Ok(Reply {
                             status: fail.status,
                             body: fail.body.to_string().into_bytes(),
@@ -284,10 +527,7 @@ pub async fn test_model(State(st): State<Arc<AppState>>, body: Bytes) -> Respons
     if st.pool.key_count() == 0 {
         return failure("no_keys", "No API keys are configured.", Some(&model), 200);
     }
-    let t = AppTransport {
-        st: st.clone(),
-        timeout: AVAILABILITY_TIMEOUT,
-    };
+    let t = AppTransport::new(st.clone(), AVAILABILITY_TIMEOUT, false);
     let payload = json!({
         "model": model,
         "messages": [{"role": "user", "content": "Reply exactly OK."}],
@@ -295,12 +535,30 @@ pub async fn test_model(State(st): State<Arc<AppState>>, body: Bytes) -> Respons
         "stream": false,
     });
     match t.chat(payload).await {
-        Err(_) => failure(
+        Err(err) if err.timeout => failure(
             "timeout",
             "The model did not answer within the probe deadline.",
             Some(&model),
             200,
         ),
+        Err(_) => {
+            let readiness = pool_readiness(&st);
+            if readiness != PoolReadiness::Ready {
+                failure(
+                    "pool_unavailable",
+                    pool_reason(readiness),
+                    Some(&model),
+                    200,
+                )
+            } else {
+                failure(
+                    "unavailable",
+                    "The availability check could not reach the model.",
+                    Some(&model),
+                    200,
+                )
+            }
+        }
         Ok(r) => match availability(r.status, &r.body) {
             Ok(chars) => json_response(
                 200,
@@ -316,13 +574,31 @@ pub async fn test_model(State(st): State<Arc<AppState>>, body: Bytes) -> Respons
     }
 }
 
-async fn probe_one(st: &Arc<AppState>, model: &str) -> Result<(Value, Value, bool), String> {
-    let t = AppTransport {
-        st: st.clone(),
-        timeout: PROBE_CALL_TIMEOUT,
-    };
+enum ProbeOneResult {
+    Checked {
+        validation: Value,
+        proof: Value,
+        passed: bool,
+    },
+    /// The key pool or provider account was unavailable. Nothing was recorded,
+    /// because the result says nothing about the model.
+    Deferred(String),
+}
+
+async fn probe_one(st: &Arc<AppState>, model: &str) -> Result<ProbeOneResult, String> {
+    let t = AppTransport::new(st.clone(), PROBE_CALL_TIMEOUT, true);
     let now = clock::now();
     let report = probe_model(&t, model, &ProbeOptions::default(), now as u64).await;
+    if t.budget_blocked.load(Ordering::Relaxed) {
+        let readiness = pool_readiness(st);
+        let reason = if readiness == PoolReadiness::Ready {
+            "the key pool became unavailable during the probe".to_string()
+        } else {
+            pool_reason(readiness).to_string()
+        };
+        st.log(&format!("probe deferred for {model}: {reason}; no result recorded"));
+        return Ok(ProbeOneResult::Deferred(reason));
+    }
     let store = ValidationStore::new(&st.config_dir);
     let row = store
         .record(model, &report.outcome)
@@ -333,7 +609,11 @@ async fn probe_one(st: &Arc<AppState>, model: &str) -> Result<(Value, Value, boo
     known.insert(model.to_string(), report.proof.clone());
     let _ = proofs.save(&known);
     let proof_json = serde_json::to_value(&report.proof).unwrap_or(Value::Null);
-    Ok((Value::Object(row), proof_json, passed))
+    Ok(ProbeOneResult::Checked {
+        validation: Value::Object(row),
+        proof: proof_json,
+        passed,
+    })
 }
 
 /// `POST /api/validate-model`: the seven probes; writes `model-validation.json`
@@ -356,6 +636,12 @@ pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Res
             .probe_status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.running {
+            return json_response(
+                409,
+                json!({"ok": false, "error": "A probe job is already running. Pause it or wait for it to finish."}),
+            );
+        }
         s.running = true;
         s.source = "single".to_string();
         s.total = 1;
@@ -363,7 +649,10 @@ pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Res
         s.passed = 0;
         s.failed = 0;
         s.current_model = Some(model.clone());
-        s.current_step = "probing".to_string();
+        s.current_step = "starting".to_string();
+        s.current_call = 0;
+        s.paused = false;
+        s.pending_models.clear();
         s.last_error = None;
     }
     let res = probe_one(&st, &model).await;
@@ -373,20 +662,33 @@ pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Res
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.running = false;
-        s.completed = 1;
         s.current_model = None;
         s.current_step = "idle".to_string();
-        s.last_run_epoch_s = Some(clock::now() as u64);
-        if let Ok((_, _, passed)) = &res {
-            if *passed {
-                s.passed = 1;
-            } else {
-                s.failed = 1;
+        s.current_call = 0;
+        match &res {
+            Ok(ProbeOneResult::Checked { passed, .. }) => {
+                s.completed = 1;
+                if *passed {
+                    s.passed = 1;
+                } else {
+                    s.failed = 1;
+                }
+                s.last_run_epoch_s = Some(clock::now() as u64);
+            }
+            Ok(ProbeOneResult::Deferred(reason)) => {
+                s.last_error = Some(reason.clone());
+            }
+            Err(error) => {
+                s.last_error = Some(error.clone());
             }
         }
     }
     match res {
-        Ok((validation, proof, _)) => json_response(
+        Ok(ProbeOneResult::Checked {
+            validation,
+            proof,
+            ..
+        }) => json_response(
             200,
             json!({
                 "ok": true,
@@ -395,96 +697,216 @@ pub async fn validate_model(State(st): State<Arc<AppState>>, body: Bytes) -> Res
                 "proof": proof,
             }),
         ),
+        Ok(ProbeOneResult::Deferred(reason)) => json_response(
+            503,
+            json!({
+                "ok": false,
+                "error": format!("Check deferred: {reason}. No result was recorded.")
+            }),
+        ),
         Err(msg) => json_response(503, json!({"ok": false, "error": msg})),
     }
 }
 
-async fn run_batch_job(st: Arc<AppState>, models: Vec<String>, source: &'static str) {
-    let Ok(_guard) = st.probe_lock.try_lock() else {
-        return;
-    };
-    let total = models.len();
-    {
-        let mut s = st
+/// The only batch executor. `probe_batch` and the scheduler only reserve a
+/// persisted job before returning, so two requests can never both own it.
+async fn run_batch_job(st: Arc<AppState>) {
+    // Serialise the whole job with single checks and the live catalog. This
+    // also makes the proof store's read-modify-write safe within the app.
+    let _guard = st.probe_lock.lock().await;
+    let (source, total) = {
+        let s = st
             .probe_status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.running = true;
-        s.source = source.to_string();
-        s.total = total;
-        s.completed = 0;
-        s.passed = 0;
-        s.failed = 0;
-        s.current_model = None;
-        s.current_step = "probing".to_string();
-        s.last_error = None;
-    }
-    st.log(&format!("probe ({source}): starting slow check for {total} model(s)"));
-    for (idx, model) in models.iter().enumerate() {
-        {
+        (s.source.clone(), s.total)
+    };
+    st.log(&format!(
+        "probe ({source}): starting or resuming slow check for {total} model(s)"
+    ));
+
+    loop {
+        let next = {
             let mut s = st
                 .probe_status
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            s.current_model = Some(model.clone());
-            s.current_step = "probing".to_string();
-        }
-        match probe_one(&st, model).await {
-            Ok((validation, _, passed)) => {
+            if !s.running || s.pending_models.is_empty() {
+                None
+            } else if s.paused {
+                s.current_step = "paused".to_string();
+                None
+            } else {
+                let model = s.pending_models[0].clone();
+                s.current_model = Some(model.clone());
+                s.current_step = "starting".to_string();
+                s.current_call = 0;
+                Some(model)
+            }
+        };
+        let Some(model) = next else {
+            break;
+        };
+
+        // Do not spend a model result while the whole pool is cooling, the
+        // account is throttled, or no valid key exists.
+        let ready = loop {
+            let paused = st
+                .probe_status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .paused;
+            if paused {
                 let mut s = st
                     .probe_status
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                s.completed += 1;
-                if passed {
-                    s.passed += 1;
-                    st.log(&format!("✓ probe ({}/{total}): {model} passed", idx + 1));
-                } else {
-                    s.failed += 1;
-                    let reason = validation
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("probe_failed");
-                    s.last_error = Some(format!("{model}: {reason}"));
-                    st.log(&format!(
-                        "✗ probe ({}/{total}): {model} failed ({reason})",
-                        idx + 1
-                    ));
-                }
+                s.current_step = "paused".to_string();
+                break false;
             }
-            Err(err) => {
+            let readiness = pool_readiness(&st);
+            if readiness == PoolReadiness::Ready {
+                break true;
+            }
+            if readiness == PoolReadiness::NoUsableKeys {
+                let reason = pool_reason(readiness);
                 let mut s = st
                     .probe_status
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                s.completed += 1;
-                s.failed += 1;
-                s.last_error = Some(format!("{model}: {err}"));
+                s.paused = true;
+                s.current_step = "paused".to_string();
+                s.current_model = Some(model.clone());
+                s.last_error = Some(format!("{model}: {reason}"));
+                s.save_job(&st.config_dir);
+                drop(s);
+                st.log(&format!("probe paused: {reason}; no result recorded"));
+                return;
             }
-        }
-        if idx + 1 < total {
             {
                 let mut s = st
                     .probe_status
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                s.current_step = "pacing".to_string();
+                s.current_step = "waiting_pool".to_string();
+                s.last_error = Some(format!("{model}: {}", pool_reason(readiness)));
             }
-            tokio::time::sleep(PROBE_PACE_DELAY).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        if !ready {
+            continue;
+        }
+
+        match probe_one(&st, &model).await {
+            Ok(ProbeOneResult::Checked { validation, passed, .. }) => {
+                let (completed, still_pending) = {
+                    let mut s = st
+                        .probe_status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if s.pending_models.first().map(String::as_str) == Some(model.as_str()) {
+                        s.pending_models.remove(0);
+                    }
+                    s.completed += 1;
+                    if passed {
+                        s.passed += 1;
+                    } else {
+                        s.failed += 1;
+                        let reason = validation
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("probe_failed");
+                        s.last_error = Some(format!("{model}: {reason}"));
+                    }
+                    s.current_model = None;
+                    s.current_call = 0;
+                    s.current_step = if s.pending_models.is_empty() {
+                        "finishing".to_string()
+                    } else {
+                        "idle".to_string()
+                    };
+                    let completed = s.completed;
+                    let still_pending = !s.pending_models.is_empty();
+                    s.save_job(&st.config_dir);
+                    (completed, still_pending)
+                };
+                if passed {
+                    st.log(&format!(
+                        "✓ probe ({completed}/{total}): {model} passed"
+                    ));
+                } else {
+                    st.log(&format!(
+                        "✗ probe ({completed}/{total}): {model} failed"
+                    ));
+                }
+                if still_pending {
+                    let paused = st
+                        .probe_status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .paused;
+                    if !paused {
+                        {
+                            let mut s = st
+                                .probe_status
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            s.current_step = "pacing".to_string();
+                        }
+                        tokio::time::sleep(PROBE_PACE_DELAY).await;
+                    }
+                }
+            }
+            Ok(ProbeOneResult::Deferred(reason)) => {
+                let mut s = st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.current_step = "waiting_pool".to_string();
+                s.last_error = Some(format!("{model}: {reason}"));
+                s.current_call = 0;
+                drop(s);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(error) => {
+                let mut s = st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.paused = true;
+                s.current_step = "paused".to_string();
+                s.last_error = Some(format!("{model}: {error}"));
+                s.save_job(&st.config_dir);
+                drop(s);
+                st.log(&format!("probe paused: {model}: {error}"));
+                return;
+            }
         }
     }
-    {
+
+    let finished = {
         let mut s = st
             .probe_status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.running = false;
-        s.current_model = None;
-        s.current_step = "idle".to_string();
-        s.last_run_epoch_s = Some(clock::now() as u64);
+        if s.running && s.pending_models.is_empty() {
+            s.running = false;
+            s.paused = false;
+            s.current_model = None;
+            s.current_call = 0;
+            s.current_step = "idle".to_string();
+            s.last_run_epoch_s = Some(clock::now() as u64);
+            s.save_job(&st.config_dir);
+            Some((s.passed, s.completed))
+        } else {
+            s.current_step = "paused".to_string();
+            s.save_job(&st.config_dir);
+            None
+        }
+    };
+    if let Some((passed, completed)) = finished {
         st.log(&format!(
-            "probe ({source}): finished {}/{} passed",
-            s.passed, total
+            "probe ({source}): finished {passed}/{total} passed ({completed} checked)"
         ));
     }
 }
@@ -511,41 +933,152 @@ pub async fn probe_batch(State(st): State<Arc<AppState>>, body: Bytes) -> Respon
     if st.pool.key_count() == 0 {
         return json_response(400, json!({"ok": false, "error": "No API keys are configured."}));
     }
-    let is_busy = st
-        .probe_status
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .running;
-    if is_busy {
-        return json_response(
-            409,
-            json!({"ok": false, "error": "A batch or scheduled check is already running."}),
-        );
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        let Ok(v) = serde_json::from_slice(&body) else {
+            return json_response(400, json!({"ok": false, "error": "Invalid JSON body."}));
+        };
+        v
+    };
+    let listed = match payload.get("models") {
+        None => None,
+        Some(Value::Array(items)) => Some(items),
+        Some(_) => {
+            return json_response(
+                400,
+                json!({"ok": false, "error": "models must be an array of model IDs."}),
+            );
+        }
+    };
+    let probe_all = listed.is_none_or(|items| items.is_empty());
+    let mut seen = HashSet::new();
+    let requested: Vec<String> = listed
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| id.contains('/') && is_valid_model_id(id))
+        .filter(|id| seen.insert((*id).to_string()))
+        .map(str::to_string)
+        .collect();
+
+    // Reserve synchronously before any network await. A second request sees
+    // running == true and cannot enqueue or steal the same job.
+    {
+        let mut s = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.running {
+            return json_response(
+                409,
+                json!({"ok": false, "error": "A batch or scheduled check is already running or paused."}),
+            );
+        }
+        s.running = true;
+        s.source = "manual".to_string();
+        s.total = requested.len();
+        s.completed = 0;
+        s.passed = 0;
+        s.failed = 0;
+        s.current_model = None;
+        s.current_step = "fetching".to_string();
+        s.current_call = 0;
+        s.last_error = None;
+        s.paused = false;
+        s.pending_models = requested.clone();
     }
-    let requested: Vec<String> = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("models")?.as_array().cloned())
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .filter(|id| id.contains('/') && is_valid_model_id(id))
-                .collect()
-        })
-        .unwrap_or_default();
-    let models = if requested.is_empty() {
-        fetch_api_ids(&st).await.unwrap_or_default()
+
+    let models = if probe_all {
+        let mut seen = HashSet::new();
+        let fetched = fetch_api_ids(&st).await.unwrap_or_default();
+        let unique: Vec<String> = fetched
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+        if unique.is_empty() {
+            let mut s = st
+                .probe_status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if s.running && s.source == "manual" && s.pending_models.is_empty() {
+                s.running = false;
+                s.current_step = "idle".to_string();
+                s.last_error = Some("could not fetch the API model list".to_string());
+            }
+            return json_response(
+                400,
+                json!({"ok": false, "error": "No valid models available to probe."}),
+            );
+        }
+        unique
     } else {
         requested
     };
     if models.is_empty() {
+        let mut s = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.running && s.source == "manual" && s.pending_models.is_empty() {
+            s.running = false;
+            s.current_step = "idle".to_string();
+            s.last_error = Some("no valid selected models were supplied".to_string());
+        }
         return json_response(
             400,
-            json!({"ok": false, "error": "No valid models available to probe."}),
+            json!({"ok": false, "error": "No valid models selected to probe."}),
         );
     }
     let count = models.len();
-    tokio::spawn(run_batch_job(st, models, "manual"));
+    {
+        let mut s = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.total = count;
+        s.pending_models = models;
+        s.current_step = "starting".to_string();
+        s.save_job(&st.config_dir);
+    }
     json_response(200, json!({"ok": true, "queued": count}))
+}
+
+/// POST /api/probe/pause: pause or resume the durable manual/scheduled job.
+/// The current upstream call is allowed to finish; no further calls start
+/// while paused, and completed models remain recorded across a restart.
+pub async fn probe_pause(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return json_response(400, json!({"ok": false, "error": "Invalid JSON body."}));
+    };
+    let Some(paused) = v.get("paused").and_then(Value::as_bool) else {
+        return json_response(
+            400,
+            json!({"ok": false, "error": "paused boolean is required."}),
+        );
+    };
+    let mut s = st
+        .probe_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !s.running || s.source == "single" {
+        return json_response(
+            409,
+            json!({"ok": false, "error": "There is no batch or scheduled probe job to pause."}),
+        );
+    }
+    s.paused = paused;
+    s.current_step = if paused {
+        "paused".to_string()
+    } else if s.pending_models.is_empty() {
+        "fetching".to_string()
+    } else {
+        "starting".to_string()
+    };
+    s.save_job(&st.config_dir);
+    let status = s.clone();
+    drop(s);
+    json_response(200, json!({"ok": true, "status": status}))
 }
 
 /// `POST /api/probe/auto`: enable/disable 6-hour scheduled slow polling (`00:00/06:00/12:00/18:00` local).
@@ -557,6 +1090,7 @@ pub async fn probe_auto_set(State(st): State<Arc<AppState>>, body: Bytes) -> Res
         return json_response(400, json!({"ok": false, "error": "`enabled` boolean is required."}));
     };
     let tz_min = v.get("tz_offset_min").and_then(Value::as_i64);
+    let tz_name = clean_timezone_name(v.get("tz_name"));
     let now = clock::now() as u64;
     let status = {
         let mut s = st
@@ -567,7 +1101,56 @@ pub async fn probe_auto_set(State(st): State<Arc<AppState>>, body: Bytes) -> Res
         if let Some(m) = tz_min {
             s.tz_offset_secs = m.clamp(-14 * 60, 14 * 60) * 60;
         }
+        if tz_name.is_some() {
+            s.tz_name = tz_name;
+        }
         s.next_run_epoch_s = enabled.then(|| next_slot_epoch_s(now, s.tz_offset_secs));
+        s.save_config(&st.config_dir);
+        s.clone()
+    };
+    json_response(200, json!({"ok": true, "status": status}))
+}
+
+fn clean_timezone_name(value: Option<&Value>) -> Option<String> {
+    let name = value?.as_str()?.trim();
+    (!name.is_empty()
+        && name.len() <= 80
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.')))
+    .then(|| name.to_string())
+}
+
+/// POST /api/probe/timezone: let the open dashboard refresh the offset after
+/// a daylight-saving change. The IANA name is persisted for diagnostics and
+/// future scheduling work; the server still uses the numeric offset to wake
+/// without a timezone database dependency.
+pub async fn probe_timezone_sync(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return json_response(400, json!({"ok": false, "error": "Invalid JSON body."}));
+    };
+    let Some(minutes) = v.get("tz_offset_min").and_then(Value::as_i64) else {
+        return json_response(
+            400,
+            json!({"ok": false, "error": "tz_offset_min is required."}),
+        );
+    };
+    let offset_secs = minutes.clamp(-14 * 60, 14 * 60) * 60;
+    let tz_name = clean_timezone_name(v.get("tz_name"));
+    let now = clock::now() as u64;
+    let status = {
+        let mut s = st
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = s.tz_offset_secs != offset_secs;
+        s.tz_offset_secs = offset_secs;
+        if tz_name.is_some() {
+            s.tz_name = tz_name;
+        }
+        if changed && s.auto_enabled {
+            s.next_run_epoch_s = Some(next_slot_epoch_s(now, s.tz_offset_secs));
+        }
         s.save_config(&st.config_dir);
         s.clone()
     };
@@ -577,36 +1160,106 @@ pub async fn probe_auto_set(State(st): State<Arc<AppState>>, body: Bytes) -> Res
 /// Background scheduler for the 6-hour slow all-model check (`00:00`, `06:00`, `12:00`, `18:00`).
 pub fn spawn_auto_prober(st: Arc<AppState>) {
     drop(tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        // One-second polling also picks up a newly reserved manual job and
+        // persisted jobs restored at startup without a separate queue.
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         loop {
             tick.tick().await;
+            let run_pending = {
+                let mut s = st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if s.running && !s.pending_models.is_empty() {
+                    if s.paused {
+                        s.current_step = "paused".to_string();
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            };
+            if run_pending {
+                run_batch_job(st.clone()).await;
+                continue;
+            }
             let should_run = {
                 let mut s = st
                     .probe_status
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !s.auto_enabled || s.running || st.pool.key_count() == 0 {
-                    false
-                } else {
-                    let now = clock::now() as u64;
-                    let due = s.next_run_epoch_s.unwrap_or(0);
-                    if now >= due {
-                        s.next_run_epoch_s = Some(next_slot_epoch_s(now, s.tz_offset_secs));
-                        true
-                    } else {
-                        false
-                    }
-                }
+                let busy = s.running || st.pool.key_count() == 0;
+                s.claim_due_run(clock::now() as u64, busy)
             };
             if should_run {
-                if let Some(models) = fetch_api_ids(&st).await
-                    && !models.is_empty()
-                {
-                    run_batch_job(st.clone(), models, "scheduled").await;
+                let reserved = {
+                    let mut s = st
+                        .probe_status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if s.running {
+                        false
+                    } else {
+                        s.running = true;
+                        s.source = "scheduled".to_string();
+                        s.total = 0;
+                        s.completed = 0;
+                        s.passed = 0;
+                        s.failed = 0;
+                        s.current_model = None;
+                        s.current_step = "fetching".to_string();
+                        s.current_call = 0;
+                        s.last_error = None;
+                        s.paused = false;
+                        s.pending_models.clear();
+                        true
+                    }
+                };
+                if reserved {
+                    let models = fetch_api_ids(&st).await.unwrap_or_default();
+                    if models.is_empty() {
+                        st.log("probe (scheduled): could not fetch API model list; skipped");
+                        let mut s = st
+                            .probe_status
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if s.running && s.source == "scheduled" && s.pending_models.is_empty() {
+                            s.running = false;
+                            s.current_step = "idle".to_string();
+                            s.last_error = Some("could not fetch the API model list".to_string());
+                        }
+                    } else {
+                        let mut seen = HashSet::new();
+                        let unique: Vec<String> = models
+                            .into_iter()
+                            .filter(|id| seen.insert((*id).clone()))
+                            .collect();
+                        {
+                            let mut s = st
+                                .probe_status
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            s.total = unique.len();
+                            s.pending_models = unique;
+                            s.current_step = "starting".to_string();
+                            s.save_job(&st.config_dir);
+                        }
+                        run_batch_job(st.clone()).await;
+                    }
                 } else {
-                    st.log("probe (scheduled): could not fetch API model list; skipped");
+                    st.log("probe (scheduled): slot skipped because a job is active");
                 }
+                // A slow fetch or run may have crossed another boundary. The
+                // next attempt always targets a slot strictly after this one.
+                let mut s = st
+                    .probe_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.finish_scheduled_run(clock::now() as u64);
             }
         }
     }));
@@ -648,6 +1301,10 @@ pub async fn fetch_api_ids(st: &Arc<AppState>) -> Option<Vec<String>> {
 
 /// One live-catalog cycle over the current API list. Returns how many models were probed.
 pub async fn live_cycle(st: &Arc<AppState>, max_models: usize) -> Option<usize> {
+    // The proof store updates with load -> insert -> save. Hold the same lock
+    // as manual checks and the durable batch worker for the whole cycle so
+    // two writers cannot overwrite each other's fresh proofs.
+    let _guard = st.probe_lock.lock().await;
     let ids = fetch_api_ids(st).await?;
     // Do NOT truncate `ids` here. `run_cycle` hands the same list to
     // `LiveCatalog::apply_cycle`, which reads an id missing from it as retirement, so
@@ -659,10 +1316,7 @@ pub async fn live_cycle(st: &Arc<AppState>, max_models: usize) -> Option<usize> 
             ids.len()
         ));
     }
-    let t = AppTransport {
-        st: st.clone(),
-        timeout: PROBE_CALL_TIMEOUT,
-    };
+    let t = AppTransport::new(st.clone(), PROBE_CALL_TIMEOUT, false);
     // Take the catalog out of the lock for the whole cycle: probing awaits the network.
     let mut catalog = {
         let mut g = st
@@ -837,6 +1491,145 @@ mod tests {
         let next = next_slot_epoch_s(now_utc, tz);
         assert_eq!(next - now_utc, 12_600);
         assert_eq!((next as i64 + tz).rem_euclid(AUTO_SLOT_SECS), 0);
+    }
+
+    #[test]
+    fn scheduler_skips_missed_and_busy_slots() {
+        let tz = 8 * 3600;
+        let due = next_slot_epoch_s(1_767_249_000_u64, tz);
+        let mut status = ProbeStatus {
+            auto_enabled: true,
+            tz_offset_secs: tz,
+            next_run_epoch_s: Some(due),
+            ..ProbeStatus::default()
+        };
+
+        assert!(!status.claim_due_run(due - 1, false));
+        assert!(status.claim_due_run(due, false));
+        let following = due + AUTO_SLOT_SECS as u64;
+        assert_eq!(status.next_run_epoch_s, Some(following));
+
+        // The scheduled job ran past the following boundary. Its next run is
+        // the next boundary after completion, never the slot it missed.
+        let late = following + AUTO_SLOT_SECS as u64 + 60;
+        status.finish_scheduled_run(late);
+        let after_overrun = status.next_run_epoch_s.unwrap();
+        assert!(after_overrun > late);
+        assert_eq!((after_overrun as i64 + tz).rem_euclid(AUTO_SLOT_SECS), 0);
+
+        // A due slot occupied by another batch is skipped rather than queued
+        // and fired immediately when that batch finishes.
+        assert!(!status.claim_due_run(after_overrun, true));
+        assert_eq!(
+            status.next_run_epoch_s,
+            Some(after_overrun + AUTO_SLOT_SECS as u64)
+        );
+        assert!(!status.claim_due_run(after_overrun + 1, false));
+
+        status.auto_enabled = false;
+        let disabled_next = status.next_run_epoch_s;
+        assert!(!status.claim_due_run(after_overrun + AUTO_SLOT_SECS as u64, false));
+        assert_eq!(status.next_run_epoch_s, disabled_next);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_pacer_spaces_concurrent_calls_at_no_more_than_24_per_minute() {
+        let pacer = ProbePacer::default();
+        let origin = tokio::time::Instant::now();
+        let (a, b, c) = tokio::join!(pacer.acquire(), pacer.acquire(), pacer.acquire());
+        let mut starts = [
+            a.duration_since(origin),
+            b.duration_since(origin),
+            c.duration_since(origin),
+        ];
+        starts.sort();
+        assert_eq!(starts[0], Duration::ZERO);
+        assert_eq!(starts[1], PROBE_REQUEST_INTERVAL);
+        assert_eq!(starts[2], PROBE_REQUEST_INTERVAL * 2);
+        assert_eq!(PROBE_REQUEST_INTERVAL * 24, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn paused_job_survives_a_status_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut status = ProbeStatus {
+            running: true,
+            source: "manual".to_string(),
+            total: 3,
+            completed: 1,
+            passed: 1,
+            failed: 0,
+            paused: true,
+            pending_models: vec!["vendor/two".into(), "vendor/three".into()],
+            ..ProbeStatus::default()
+        };
+        status.save_job(dir.path());
+        let loaded = ProbeStatus::load(dir.path());
+        assert!(loaded.running);
+        assert!(loaded.paused);
+        assert_eq!(loaded.total, 3);
+        assert_eq!(loaded.completed, 1);
+        assert_eq!(loaded.passed, 1);
+        assert_eq!(
+            loaded.pending_models,
+            vec!["vendor/two".to_string(), "vendor/three".to_string()]
+        );
+
+        status.running = false;
+        status.paused = false;
+        status.pending_models.clear();
+        status.save_job(dir.path());
+        assert!(!dir.path().join(PROBE_JOB_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn exhausted_pool_defers_probe_without_recording_model_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keys.json"), r#"["nvapi-test-key-1"]"#).unwrap();
+        let built =
+            crate::app::build_with(dir.path(), 1919, false, data.path().to_path_buf()).unwrap();
+        built
+            .state
+            .pool
+            .mark_key_failed("nvapi-test-key-1", Some(429), None, Some("60"));
+        assert_ne!(pool_readiness(&built.state), PoolReadiness::Ready);
+
+        let result = probe_one(&built.state, "vendor/model").await.unwrap();
+        assert!(matches!(result, ProbeOneResult::Deferred(_)));
+        assert!(ValidationStore::new(dir.path()).load().is_empty());
+        assert!(ProofStore::new(dir.path()).load(clock::now() as u64).is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_reservation_is_atomic_and_deduplicates_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keys.json"), r#"["nvapi-test-key-1"]"#).unwrap();
+        let built =
+            crate::app::build_with(dir.path(), 1919, false, data.path().to_path_buf()).unwrap();
+        let request = || {
+            Bytes::from(
+                json!({"models": ["vendor/one", "vendor/one", "vendor/two"]}).to_string(),
+            )
+        };
+        let first = probe_batch(State(built.state.clone()), request()).await;
+        assert_eq!(first.status(), 200);
+        let second = probe_batch(State(built.state.clone()), request()).await;
+        assert_eq!(second.status(), 409);
+        let status = built
+            .state
+            .probe_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(status.running);
+        assert_eq!(status.total, 2);
+        assert_eq!(
+            status.pending_models,
+            vec!["vendor/one".to_string(), "vendor/two".to_string()]
+        );
+        assert!(dir.path().join(PROBE_JOB_FILE).exists());
     }
 
     #[tokio::test(start_paused = true)]

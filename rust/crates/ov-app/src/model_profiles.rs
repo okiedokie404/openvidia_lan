@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelProfile {
@@ -129,6 +129,66 @@ fn is_mistral(profile_name: &str, model: &str) -> bool {
     profile_name.to_lowercase().contains("mistral") || model.to_lowercase().contains("mistral")
 }
 
+fn function_takes_no_arguments(tool: &Value) -> bool {
+    let Some(function) = tool.get("function").unwrap_or(tool).as_object() else {
+        return false;
+    };
+    match function.get("parameters") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(parameters)) => match parameters.get("properties") {
+            Some(Value::Object(properties)) => properties.is_empty(),
+            Some(_) => false,
+            // An omitted properties map is unambiguous only for an empty
+            // schema or the plain {"type":"object"} form. Do not guess for
+            // $ref/oneOf/allOf schemas that may declare arguments indirectly.
+            None => parameters.is_empty()
+                || (parameters.len() == 1 && parameters.contains_key("type")),
+        },
+        _ => false,
+    }
+}
+
+/// NVIDIA NIM/vLLM for Super VL can invent arguments when a zero-argument
+/// tool is forced with required or a named function. The NIM guide's safe
+/// choice is auto. Only forced choices are changed; auto/none and tools that
+/// declare arguments are left untouched.
+fn avoid_forced_no_argument_tool(model: &str, obj: &mut Map<String, Value>) {
+    if !model
+        .trim()
+        .eq_ignore_ascii_case("nvidia/nemotron-3.5-super-vl-120b-a12b")
+    {
+        return;
+    }
+    let Some(Value::Array(tools)) = obj.get("tools") else {
+        return;
+    };
+    let forced_noarg = match obj.get("tool_choice") {
+        Some(Value::String(choice)) if choice == "required" => {
+            tools.iter().any(function_takes_no_arguments)
+        }
+        Some(Value::Object(choice)) => {
+            let name = choice
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| choice.get("name").and_then(Value::as_str));
+            name.is_some_and(|name| {
+                tools.iter().any(|tool| {
+                    tool.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        == Some(name)
+                        && function_takes_no_arguments(tool)
+                })
+            })
+        }
+        _ => false,
+    };
+    if forced_noarg {
+        obj.insert("tool_choice".to_string(), json!("auto"));
+    }
+}
+
 /// `ModelProfile.normalize_payload`, in place on an owned object.
 ///
 /// - Mistral: drop `tool_choice` when the history carries a `tool` message, because
@@ -144,6 +204,8 @@ pub fn normalize_payload(profile: &ModelProfile, payload: &mut Value) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+
+    avoid_forced_no_argument_tool(&model, obj);
 
     if is_mistral(profile.name, &model) {
         let has_tool_role = obj
@@ -307,6 +369,48 @@ mod tests {
         assert_eq!(
             normalized("nvidia/nemotron-3-ultra-550b-a55b", kept)["chat_template_kwargs"],
             json!({"enable_thinking": false})
+        );
+    }
+
+    #[test]
+    fn super_vl_does_not_force_zero_argument_tools() {
+        let model = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+        let tools = json!([
+            {
+                "type": "function",
+                "function": {"name": "list_projects", "parameters": {"type": "object", "properties": {}}}
+            },
+            {
+                "type": "function",
+                "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}
+            }
+        ]);
+
+        for choice in [
+            json!("required"),
+            json!({"type": "function", "function": {"name": "list_projects"}}),
+        ] {
+            let payload = json!({"model": model, "tools": tools.clone(), "tool_choice": choice});
+            assert_eq!(
+                normalized(model, payload)["tool_choice"],
+                json!("auto")
+            );
+        }
+
+        // A forced tool that declares an argument is not affected.
+        let named = json!({"type": "function", "function": {"name": "read_file"}});
+        let payload = json!({"model": model, "tools": tools.clone(), "tool_choice": named.clone()});
+        assert_eq!(normalized(model, payload)["tool_choice"], named);
+
+        // Other models keep their existing forced-choice behaviour.
+        let other = json!({
+            "model": "nvidia/nemotron-3-ultra-550b-a55b",
+            "tools": tools.clone(),
+            "tool_choice": "required"
+        });
+        assert_eq!(
+            normalized("nvidia/nemotron-3-ultra-550b-a55b", other)["tool_choice"],
+            json!("required")
         );
     }
 

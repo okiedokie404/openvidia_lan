@@ -62,6 +62,9 @@ struct Pair {
 #[derive(Debug, Default)]
 struct ModelState {
     failures: u32,
+    /// Consecutive latency-only failures. They degrade the model but do not
+    /// count as hard circuit failures until the rate window trips.
+    slow_streak: u32,
     opened_at: Option<Instant>,
     /// Last outcomes, oldest first: `true` when the request succeeded.
     recent: VecDeque<bool>,
@@ -87,6 +90,7 @@ impl ModelState {
     /// A clean slate, so the next request is an honest probe.
     fn reset_circuit(&mut self) {
         self.failures = 0;
+        self.slow_streak = 0;
         self.opened_at = None;
         self.recent.clear();
     }
@@ -359,6 +363,7 @@ impl NativePool {
                     "failure_rate": round_to(rate, 2),
                     "circuit_open": circuit_open,
                     "consecutive_failures": s.failures,
+                    "slow_streak": s.slow_streak,
                 }),
             ));
         }
@@ -507,6 +512,7 @@ impl KeyPool for NativePool {
         if r.ok {
             m.success += 1;
             m.failures = 0;
+            m.slow_streak = 0;
             if !m.tripped() {
                 m.opened_at = None;
             }
@@ -518,13 +524,24 @@ impl KeyPool for NativePool {
             }
             return;
         }
+        if r.too_slow {
+            // A slow first byte is latency, not proof that the model is
+            // broken. Keep it in the rolling rate window (enough slow
+            // outcomes may still trip the rate rule) but do not increment the
+            // hard consecutive-failure counter.
+            m.too_slow += 1;
+            m.slow_streak = m.slow_streak.saturating_add(1);
+            if m.opened_at.is_none() && m.tripped() {
+                m.opened_at = Some(Instant::now());
+            }
+            return;
+        }
+        m.slow_streak = 0;
         m.failures += 1;
         if m.opened_at.is_none() && m.tripped() {
             m.opened_at = Some(Instant::now());
         }
-        if r.too_slow {
-            m.too_slow += 1;
-        } else if matches!(r.status, 502..=504) {
+        if matches!(r.status, 502..=504) {
             m.gateway_timeouts += 1;
         } else if r.status == 429 {
             m.rate_limited += 1;
@@ -730,6 +747,38 @@ mod tests {
             },
         );
         assert!(!p.is_model_circuit_open("m"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_first_bytes_are_soft_until_the_rate_window_trips() {
+        let p = pool(1);
+        for _ in 0..4 {
+            p.record_model_result(
+                "m",
+                ModelResult {
+                    status: 504,
+                    too_slow: true,
+                    ..ModelResult::default()
+                },
+            );
+        }
+        let health = p.model_health().into_iter().next().unwrap().1;
+        assert_eq!(health["too_slow"], json!(4));
+        assert_eq!(health["slow_streak"], json!(4));
+        assert_eq!(health["consecutive_failures"], json!(0));
+        assert_eq!(health["circuit_open"], json!(false));
+
+        // The fifth slow outcome is enough for the 50% rate rule to open the
+        // circuit; recovery still needs a real success after the reset.
+        p.record_model_result(
+            "m",
+            ModelResult {
+                status: 504,
+                too_slow: true,
+                ..ModelResult::default()
+            },
+        );
+        assert!(p.is_model_circuit_open("m"));
     }
 
     #[tokio::test(start_paused = true)]

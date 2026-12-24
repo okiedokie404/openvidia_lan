@@ -123,7 +123,8 @@
                 </label>
                 <button class="btn btn-xs btn-primary" id="batchCheckBtn" type="button" data-i18n="check_selected">Check selected</button>
                 <button class="btn btn-xs" id="batchAllBtn" type="button" data-i18n="check_all">Check all (slow)</button>
-                <label class="scope-toggle probe-auto-toggle" data-i18n-title="auto_probe_tip" title="Runs a slow one-by-one check across all catalog models at 00:00, 06:00, 12:00, and 18:00 local time without exceeding the 28 RPM limit.">
+                <button class="btn btn-xs" id="probePauseBtn" type="button" data-i18n="pause_job" hidden>Pause</button>
+                <label class="scope-toggle probe-auto-toggle" data-i18n-title="auto_probe_tip" title="Runs a slow one-by-one check across all catalog models at 00:00, 06:00, 12:00, and 18:00 local time. Probe calls are spaced at least 2.5 seconds apart, below the 28 RPM limit.">
                   <input type="checkbox" id="autoProbeToggle" />
                   <span data-i18n="auto_probe">Auto-check every 6h (00/06/12/18)</span>
                 </label>
@@ -140,8 +141,8 @@
                   <div class="rank-list" id="rankSpeedList"></div>
                 </div>
                 <div class="rank-col">
-                  <h4 class="rank-title" data-i18n="rank_cap_title">Overall Capability Ranking</h4>
-                  <p class="rank-sub" data-i18n="rank_cap_desc">Ordered by tool support, Daily bench quality, context, and stability.</p>
+                  <h4 class="rank-title" data-i18n="rank_cap_title">Measured Capability Evidence</h4>
+                  <p class="rank-sub" data-i18n="rank_cap_desc">Side-by-side facts only. No composite score; missing or stale evidence is labelled.</p>
                   <div class="rank-list" id="rankCapList"></div>
                 </div>
               </div>

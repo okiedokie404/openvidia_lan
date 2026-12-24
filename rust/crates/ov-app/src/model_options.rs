@@ -135,9 +135,30 @@ fn step_native_effort(effort: &str) -> Option<&'static str> {
     }
 }
 
+const SUPER_VL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+
+fn is_super_vl(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case(SUPER_VL)
+}
+
+/// Nemotron 3.5 Super VL's hosted schema exposes none/low/high only. Map the
+/// generic dashboard levels onto that native enum; never turn them into the
+/// generic chat-template + temperature payloads.
+fn super_vl_native_effort(effort: &str) -> Option<&'static str> {
+    match effort.to_ascii_lowercase().as_str() {
+        "none" => Some("none"),
+        "minimal" | "low" => Some("low"),
+        "medium" | "high" | "xhigh" | "max" => Some("high"),
+        _ => None,
+    }
+}
+
 /// Models that accept `reasoning_effort` directly instead of the generic
 /// chat-template payloads. Returns the level to send for a requested effort.
 fn native_effort(model: &str, effort: &str) -> Option<&'static str> {
+    if is_super_vl(model) {
+        return super_vl_native_effort(effort);
+    }
     match model {
         "moonshotai/kimi-k3.1-pro" => kimi_native_effort(effort),
         "z-ai/glm-5.3-flash" => glm_native_effort(effort),
@@ -163,6 +184,12 @@ fn native_off_level(model: &str) -> Option<&'static str> {
 /// the global value applies only to models without a policy.
 pub fn policy(model: &str) -> (&'static str, &'static str) {
     let lower = model.to_lowercase();
+    if is_super_vl(&lower) {
+        // Preserve the hosted model's reasoning default (high) and its official
+        // sampling defaults. Explicit per-model effort/thinking settings below
+        // are translated to native reasoning_effort none/low/high.
+        return ("on", "auto");
+    }
     if lower == "moonshotai/kimi-k3.1-pro" {
         // Kimi exposes native reasoning levels and nothing else: its default is max.
         return ("auto", "max");
@@ -238,6 +265,28 @@ pub fn apply_with(opts: &Value, payload: &mut Value) {
         .get("reasoning_effort")
         .and_then(Value::as_str)
         .map(str::to_string);
+    if is_super_vl(&model) {
+        // Client native levels win. Otherwise apply a configured native level,
+        // or translate an explicit thinking-off choice to reasoning_effort none.
+        // With no explicit setting, send neither field: the hosted endpoint
+        // keeps its documented high-reasoning and 1.0 / 0.95 sampling defaults.
+        if let Some(client) = client_effort.as_deref() {
+            let chosen = super_vl_native_effort(client).unwrap_or(client);
+            obj.insert("reasoning_effort".to_string(), json!(chosen));
+            return;
+        }
+        if effort != "auto"
+            && let Some(chosen) = super_vl_native_effort(&effort)
+        {
+            obj.insert("reasoning_effort".to_string(), json!(chosen));
+            return;
+        }
+        let (mode, _) = resolve(opts, &model, "thinking", "auto");
+        if mode == "off" {
+            obj.insert("reasoning_effort".to_string(), json!("none"));
+        }
+        return;
+    }
     if effort != "auto"
         && let Some(configured_effort) = native_effort(&model, &effort)
     {
@@ -433,6 +482,10 @@ mod tests {
 
     #[test]
     fn policy_defaults_follow_the_served_model() {
+        assert_eq!(
+            policy("nvidia/nemotron-3.5-super-vl-120b-a12b"),
+            ("on", "auto")
+        );
         assert_eq!(policy("moonshotai/kimi-k3.1-pro"), ("auto", "max"));
         assert_eq!(
             policy("nvidia/nemotron-3.5-lightning-30b-a3b"),
@@ -455,6 +508,65 @@ mod tests {
         let mut p = json!({"model": "nvidia/nemotron-3.5-lightning-30b-a3b"});
         apply_with(&opts, &mut p);
         assert_eq!(p["chat_template_kwargs"]["enable_thinking"], json!(true));
+    }
+
+    #[test]
+    fn super_vl_keeps_hosted_defaults_and_uses_native_effort_levels() {
+        let model = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+        let opts = defaults();
+
+        // No explicit setting: no conflicting template flag and no generic
+        // temperature override. NVIDIA defaults (high reasoning, 1.0/0.95)
+        // remain in force.
+        let mut p = json!({"model": model});
+        apply_with(&opts, &mut p);
+        assert_eq!(p, json!({"model": model}));
+
+        // A client native value wins and is normalized to none/low/high.
+        for (client, native) in [
+            ("none", "none"),
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("max", "high"),
+        ] {
+            let mut q = json!({"model": model, "reasoning_effort": client});
+            apply_with(&opts, &mut q);
+            assert_eq!(q["reasoning_effort"], json!(native), "client={client}");
+            assert!(q.get("chat_template_kwargs").is_none());
+            assert!(q.get("temperature").is_none());
+        }
+
+        // Dashboard effort levels also stay native and do not inject the
+        // generic effort_payload temperatures.
+        for (selected, native) in [
+            ("none", "none"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("max", "high"),
+        ] {
+            let mut configured = defaults();
+            configured["per_model"][model] = json!({"reasoning_effort": selected});
+            let mut r = json!({"model": model});
+            apply_with(&configured, &mut r);
+            assert_eq!(r["reasoning_effort"], json!(native), "selected={selected}");
+            assert!(r.get("chat_template_kwargs").is_none());
+            assert!(r.get("temperature").is_none());
+        }
+
+        // Thinking off uses the native disable value rather than a template flag.
+        let mut off = defaults();
+        off["per_model"][model] = json!({"thinking": "off"});
+        let mut s = json!({"model": model});
+        apply_with(&off, &mut s);
+        assert_eq!(s["reasoning_effort"], json!("none"));
+        assert!(s.get("chat_template_kwargs").is_none());
+        assert_eq!(
+            read_setting(&opts, model, "thinking", "auto"),
+            ("on".to_string(), true)
+        );
     }
 
     #[test]

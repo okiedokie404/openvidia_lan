@@ -20,14 +20,15 @@ This document records all modifications made on top of the `3.0.3` baseline (`49
 ### Wave 2 (staged): Slow Batch Probing, 6h Auto-Probe, Extended Proofs & Dual Rankings
 | File | Summary |
 |---|---|
-| `rust/crates/ov-app/src/forward.rs` | Added `probe_status: Mutex<crate::prober::ProbeStatus>` to `AppState` |
-| `rust/crates/ov-app/src/app.rs` | Initialized `probe_status: Mutex::new(crate::prober::ProbeStatus::load(dir))` |
-| `rust/crates/ov-app/src/prober.rs` | Added `ProbeStatus`, `AutoProbeConfig` (`auto_probe.json`), `PROBE_PACE_DELAY` (4s), `next_slot_epoch_s()`, shared `probe_one()`, `run_batch_job()`, `model_proofs_get`, `probe_status_get`, `probe_batch`, `probe_auto_set`, `spawn_auto_prober()`, and `next_slot_aligns_to_six_hour_local_boundaries` test |
-| `rust/crates/ov-app/src/webui.rs` | Wired `/api/model-proofs`, `/api/probe/status`, `/api/probe/batch`, and `/api/probe/auto` |
+| `rust/crates/ov-app/src/forward.rs` | Added `probe_status` and the shared `ProbePacer` to `AppState` |
+| `rust/crates/ov-app/src/app.rs` | Initialized `probe_status` and `probe_pacer` |
+| `rust/crates/ov-app/src/prober.rs` | Durable queue/status (`probe_job.json`, `auto_probe.json`), paced transport, pool-aware deferral, pause/resume, scheduler, stage progress and timezone refresh |
+| `rust/crates/ov-probe/src/net.rs` | Added optional `Transport::stage` hook and invoked it at each probe stage |
+| `rust/crates/ov-app/src/webui.rs` | Wired `/api/model-proofs`, `/api/probe/status`, `/api/probe/batch`, `/api/probe/pause`, `/api/probe/auto` and `/api/probe/timezone` |
 | `rust/crates/ov-app/src/main.rs` | Spawned `ov_app::prober::spawn_auto_prober(built.state.clone())` in `run_once` |
 | `rust/crates/ov-app/web/index.html` | Added `#probeToolbar` (`#selectAllModels`, `#batchCheckBtn`, `#batchAllBtn`, `#autoProbeToggle`, `#autoProbeNext`), `#probeProgressBar`, and `#modelRankings` (`#rankSpeedList`, `#rankCapList`); added `data-i18n` / `data-i18n-title` attributes |
 | `rust/crates/ov-app/web/styles.css` | Added styles for `.probe-toolbar`, `.probe-progress`, `.model-chk` (`order: -1`), `.model-explain`, `.rankings-grid`, `.rank-col`, `.rank-list`, `.rank-item` |
-| `rust/crates/ov-app/web/main.js` | Removed `▶` quick test button from model rows; added multi-select checkboxes, `pollProofs()`, `pollProbeStatus()`, `renderProbeStatus()`, `explainModel()`, `renderRankings()`, and extended `I18N` + `data-i18n-title` support |
+| `rust/crates/ov-app/web/main.js` | Batch selection, pause/resume, stage progress, timezone sync, evidence-only capability panel, English/Traditional Chinese controls and labels |
 
 ---
 
@@ -40,23 +41,43 @@ This document records all modifications made on top of the `3.0.3` baseline (`49
 - `/v1/*` remains unauthenticated per `SECURITY.md`.
 
 ### 2. Slow Batch Probing & 6h Scheduler (`prober.rs`)
-- **Pacing**: `run_batch_job()` processes one model at a time and sleeps `PROBE_PACE_DELAY` (4 seconds) between models so batch and scheduled runs respect the `28 RPM` ceiling (`ov_rotation::ladder::MAX_RPM`).
-- **6h Schedule**: `spawn_auto_prober()` wakes every 30s and triggers an all-model slow round-robin when `auto_enabled` is true and wall-clock time reaches `00:00`, `06:00`, `12:00`, or `18:00` local time (`next_slot_epoch_s` using `tz_offset_secs` persisted in `<config_dir>/auto_probe.json`).
+- **Pacing**: A full model check is several upstream calls (at least 7 and up to 13 for a model that passes), so sleeping only between models cannot bound RPM. `ProbePacer` lives in `AppState` and gates every `AppTransport::chat` call made by the prober, including manual validation, batch jobs, and the optional live-catalog cycle. It serialises callers and spaces the start of each call by `PROBE_REQUEST_INTERVAL` (2.5 seconds), which permits at most 24 probe calls per minute on average, below the `28 RPM` ceiling (`ov_rotation::ladder::MAX_RPM`). `run_batch_job()` still processes one model at a time and sleeps `PROBE_PACE_DELAY` (4 seconds) between models as an extra gap. The per-call timer starts after the pacing wait, so waiting for quota is not counted as an upstream timeout.
+- **Durable single worker**: `probe_batch()` and the scheduler only reserve a job synchronously in `ProbeStatus`; one background worker in `spawn_auto_prober()` executes it. The request that reserves the job wins and a concurrent request receives `409`, closing the old check-then-spawn race. Model IDs are de-duplicated. The unfinished models and counters live in `<config_dir>/probe_job.json` (mode 0600, atomic rename), updated after every completed model. An interrupted run resumes on startup and retries the in-flight model; previously completed model evidence is already in the validation/proof stores.
+- **Pause / resume**: `POST /api/probe/pause` with `{"paused":true|false}` pauses before the next upstream call and resumes the same durable job. `AppTransport` waits before consuming a pacer slot or starting the per-call timeout. Completed models stay saved; a paused job survives a restart. The dashboard shows a Pause/Resume button and the current stage and call number.
+- **Pool-aware deferral**: before each model and each upstream call, the prober checks `NativePool::count_live()` and `is_pool_throttled()`. If every key is cooling or at its RPM ceiling, the job displays `waiting_pool` and retries without touching evidence. If no valid key exists, the job pauses and persists its remainder. A pool failure discovered inside `forward` marks the transport report as deferred; `probe_one` then records neither validation nor proof, so account throttling or key exhaustion is never saved as a model failure.
+- **6h Schedule**: `spawn_auto_prober()` wakes every second (so manual durable jobs are picked up promptly) and triggers an all-model slow round-robin when `auto_enabled` is true and wall-clock time reaches `00:00`, `06:00`, `12:00`, or `18:00` local time (`next_slot_epoch_s` using `tz_offset_secs` persisted in `<config_dir>/auto_probe.json`). A due slot is skipped when another probe job is still running or no key is configured. After a scheduled attempt finishes, `next_run_epoch_s` is moved to the next boundary strictly after completion, so a long run that crosses one or more slots does not immediately start another run. The timer also uses `MissedTickBehavior::Skip`.
+- **Timezone refresh**: the browser also sends its IANA name (`tz_name`) and offset when enabling auto mode and in the timezone refresh endpoint. The scheduler keeps using the stored numeric offset because the Rust binary has no timezone database dependency; an open dashboard notices an offset change (for example DST) and updates/reschedules it. The persisted schedule still depends on the last synced offset while no dashboard is open.
+- **Evidence write serialisation**: `live_cycle()`, a single check and the durable batch worker all use `AppState::probe_lock` for their whole evidence update. The proof store's load-insert-save sequence can no longer interleave with another probe writer in this process.
 - **Clippy lints**: `ov-app/Cargo.toml` denies `unwrap_used`, `expect_used`, and `panic` in non-test code. All new Rust code avoids them.
 
 ### 3. Web Dashboard & Test VM Invariants (`web/main.js`, `dashboard.test.cjs`)
 - `dashboard.test.cjs` executes `main.js.split('/* ── Init ─')[0]` inside `node:vm` with mocked `document` (no `document.body`) and `localStorage.getItem()` returning `null`.
 - **Language default**: `lang` must default to `'en'` when `localStorage` has no `openvidia-lang` entry so existing assertions on English text pass.
 - **Row child order**: `dashboard.test.cjs` expects `modelList.children[0].children[0]` to be `.browser-info`. Therefore `.model-chk` is appended *after* `.browser-acts` and positioned visually on the left via CSS `order: -1`.
+- **Capability evidence, not a score**: the old composite formula (tools × 100 + bench × 50 + log(context) × 3 + vision − penalty) has been removed. The second panel is called "Measured Capability Evidence / 實測能力證據", lists models alphabetically, shows recorded facts and explicit missing/stale labels, and never turns missing evidence into zero-valued quality. The speed panel uses completed live traffic only (circuit state, then TTFT, then throughput); the tiny synthetic probe no longer supplies model tok/s.
+- **Honest throughput metric**: traffic throughput is provider-reported `completion_tokens` from completed requests divided by full request wall time. It is labelled E2E because it includes queueing, prefill, reasoning and inter-chunk gaps; it is not decode-only tok/s. Failed attempts and SSE chunk counts are excluded. The synthetic proof uses the same end-to-end definition for compatibility but is not displayed as model speed.
+- **Capability is separate from transient slowness**: fresh validation/proof evidence stays in Tested tools through one or two soft traffic failures. The model is shown as degraded while `circuit_open` is false. Only repeated failures that open the circuit (or a failed/expired/incomplete validation) remove it; when the circuit recovers, the still-fresh capability evidence returns without requiring an immediate recheck. Midstream errors remain recorded in live health and still count toward the circuit breaker.
+- **Stage progress and localization**: `ov_probe::net::Transport` gained an optional `stage(&'static str)` hook. `AppTransport` reports reply, stream, tools, context, output and vision stages plus the call number within the current stage; `probe_model` invokes the hook without changing mock transports. New probe controls, progress states, evidence labels and validation labels have English and Traditional Chinese text.
 - **Top-level state**: `proofsByModel`, `selectedModels`, and `lastProbeStatus` are declared at the top of `main.js` before `applyLang(lang)` runs.
+
+### 4. Super VL native reasoning and forced zero-argument tools
+- **Hosted defaults preserved**: `nvidia/nemotron-3.5-super-vl-120b-a12b` is no longer covered by the generic `nvidia/*` thinking-off default. With no explicit setting, OpenVidia sends neither `chat_template_kwargs` nor generic effort temperatures, leaving NVIDIA's documented high reasoning and text sampling defaults (`temperature=1.0`, `top_p=0.95`) in force.
+- **Native levels only**: explicit client or dashboard levels are normalized to the hosted `reasoning_effort` enum: `none→none`, `minimal/low→low`, and `medium/high/xhigh/max→high`. An explicit per-model thinking-off choice maps to `reasoning_effort: none`. The generic `effort_payloads` (which change temperature) and conflicting `enable_thinking` flag are not applied to this exact model.
+- **Responses adapter**: `/v1/responses` now passes reasoning effort for Super VL as native `reasoning_effort` instead of translating it to `chat_template_kwargs.enable_thinking`, then the model options layer normalizes it.
+- **No-argument forced tool safety**: NVIDIA's NIM/vLLM guide documents invented arguments when a zero-argument tool is forced with `required` or a named function. For this exact model, `normalize_payload` changes such forced requests to `tool_choice:"auto"`. Named/required tools that declare arguments and other models are unchanged.
+- **Content-free loop diagnostics**: traffic samples may now include `finish_reason`, `reasoning_tokens` and `tool_call_count`. `/ops/traffic` aggregates `reasoning_tokens`, `tool_call_responses`, `tool_calls` and `length_finishes` in both full and recent windows. This separates repeated long output from many short tool turns without storing prompts or responses. Snapshot reliability now excludes `client_disconnected` from the denominator, matching routing order.
+- **Opt-in session pinning**: `x-openvidia-session` keeps an automatic alias on the first chosen model for a two-hour sliding TTL. Pins are per session + requested alias + agent, bounded to 1,024 entries, and evicted when the pinned model's circuit opens. Explicit model ids and explicit route headers are unchanged.
+- **Latency is soft, hard faults still count**: a first-byte timeout (`too_slow`/504) increments `slow_streak` and the rolling failure window but no longer increments `consecutive_failures`. One slow reply is visible as degraded; three hard failures still open the circuit immediately, while repeated slow outcomes can open it through the 50% rate rule (currently five consecutive slow samples with no successes). Any success resets both streaks.
+- **Compaction tool-pair audit**: the existing `safe_cut` / `orphan_free` / `assemble` guards already keep assistant tool calls and their following tool results on the same side of a split, including parallel results. Tests now pin that behaviour explicitly. The summarizer prompt also asks to preserve completed and pending tool calls with their results.
 
 ---
 
 ## Verification Status
 
 - **Executed & Passed**:
-  - `node --test rust/crates/ov-app/web/dashboard.test.cjs` — **45/45 passed**.
-- **Pending (Rust toolchain not installed on the Windows edit host)**:
+  - `node --check rust/crates/ov-app/web/main.js`.
+  - `node --test rust/crates/ov-app/web/dashboard.test.cjs` — **49/49 passed**, including stage/pause progress, evidence-only capability rendering, live-only speed metrics and soft-degradation behaviour.
+- **Pending (Rust toolchain not installed on the Windows edit host)**. The Rust tests for pacing, scheduler slots, paused-job persistence, pool deferral and atomic batch reservation were added but not executed here:
   - Run on a machine with Rust 1.89+ (e.g. the target Linux host):
     ```bash
     cd rust

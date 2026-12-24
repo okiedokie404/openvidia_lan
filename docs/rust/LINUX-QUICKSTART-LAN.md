@@ -26,8 +26,8 @@
 ## 2. 下載、編譯並安裝服務
 
 ```bash
-git clone https://github.com/autcir/openvidia.git
-cd openvidia
+git clone https://github.com/okiedokie404/openvidia_lan.git
+cd openvidia_lan
 ./install.sh --service
 ```
 
@@ -128,7 +128,7 @@ sudo ufw allow from 100.64.0.0/10 to any port 1919 proto tcp
   ```
 - **更新程式碼後重新編譯部署**：
   ```bash
-  cd ~/openvidia
+  cd ~/openvidia_lan
   git pull
   ./install.sh --service
   ```
