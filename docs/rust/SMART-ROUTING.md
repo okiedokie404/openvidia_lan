@@ -157,7 +157,14 @@ in the order they can fire:
 
 Each trigger fires once per request, honors `X-OpenVidia-Strict-Model: 1`,
 `fallback: "off"` and explicit `fallback_to` lists, and is logged to
-`failover.jsonl`. Because a read timeout means nothing reached the client, the
+`failover.jsonl`. A request that carries an image never lands on a text-only
+model: the target must carry a fresh vision proof. Because no text model can
+serve such a request at all, when no equal-or-stronger model has a vision
+proof the proxy swaps to the best-ranked vision-proven model instead of
+failing — the class floor applies only inside the vision-proven set. When a
+swap is skipped, the dashboard log names the reason (`fallback off`, no
+vision proof, no stronger class, no usable key pool). Because a read timeout
+means nothing reached the client, the
 `timeout` swap replays nothing; it exists so a model that hangs (or times out
 on a large image's prefill) does not burn its full read deadline on every
 request while the circuit needs three failures to open. The `not-served` swap

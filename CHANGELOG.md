@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An image request whose only vision-proven candidates are of a lower class no
+  longer fails with a guaranteed 504. The equal-or-stronger floor now applies
+  only inside the vision-proven set: no text model can serve an image, so when
+  no stronger VL model exists the proxy swaps to the best-ranked proven one,
+  and an unknown class of the requested model drops the floor instead of
+  disabling the swap. When a swap is skipped, the dashboard log names the
+  reason (fallback off, no vision proof, no stronger class, no usable key
+  pool).
+
 - The fallback toggle was only visible inside the fixed-model panel, so auto
   mode had no way to enable swaps at all: image and timeout swaps stayed off
   and requests stuck with a failing or hanging model until 504. The toggle now

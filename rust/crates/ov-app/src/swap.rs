@@ -253,7 +253,41 @@ pub fn pick_fallback_vision(
         .into_iter()
         .filter(|m| sees(m))
         .collect();
-    get_fallback_model(&opts, &presets, &passed, circuit_open, requested)
+    let usable = |m: &str| m != requested && !circuit_open(m);
+    if let Some(explicit) = explicit_targets(&opts, requested) {
+        if let Some(m) = explicit.into_iter().find(|m| usable(m)) {
+            return Some(m);
+        }
+    }
+    // Equal or stronger first, but only within the vision-proven set. An image
+    // cannot be served by any text model, so an unknown class of the requested
+    // model drops the floor instead of disabling the swap.
+    let floor = rank(requested, &opts);
+    let stronger = |m: &str| {
+        usable(m) && floor.map_or(true, |f| rank(m, &opts).is_some_and(|r| r >= f))
+    };
+    if let Some(m) = presets.iter().find(|m| stronger(m)) {
+        return Some(m.clone());
+    }
+    if let Some(m) = passed.iter().find(|m| stronger(m)) {
+        return Some(m.clone());
+    }
+    // No equal-or-stronger vision model: the best-ranked proven VL model still
+    // beats an honest 504, because no text model can serve the request at all.
+    let best = |list: &[String]| -> Option<String> {
+        let mut picked: Option<(&String, usize)> = None;
+        for m in list {
+            if !usable(m) {
+                continue;
+            }
+            let r = rank(m, &opts).unwrap_or(0);
+            if picked.map_or(true, |(_, br)| r > br) {
+                picked = Some((m, r));
+            }
+        }
+        picked.map(|(m, _)| m.clone())
+    };
+    best(&presets).or_else(|| best(&passed))
 }
 
 /// `fallback_allowed` (`failover.py:168-177`): whether the user's settings permit a swap.
@@ -476,6 +510,52 @@ mod tests {
                 true
             ),
             None
+        );
+    }
+
+    // An image request with no equal-or-stronger vision model still swaps to
+    // the best proven VL target: no text model can serve it, so the class
+    // floor must not turn a servable request into a guaranteed 504. The same
+    // applies when the requested model has no class at all.
+    #[test]
+    fn vision_fallback_drops_the_class_floor_before_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = ov_probe::clock::now();
+        let row = || {
+            json!({
+                "status": "passed",
+                "tested_at": ov_probe::clock::iso_utc(now),
+                "expires_at": ov_probe::clock::iso_utc(now + 3600.0),
+                "stream": true, "tool_call": true, "tool_result": true, "opencode": true,
+            })
+        };
+        std::fs::write(
+            dir.path().join("model-validation.json"),
+            json!({"schema_version": 1, "models": {
+                "openai/gpt-oss-120b": row(),
+                "qwen/qwen2.5-vl-72b": row(),
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("model-proof.json"),
+            json!({"models": {
+                "openai/gpt-oss-120b": {"checked_at": now as u64, "vision": false},
+                "qwen/qwen2.5-vl-72b": {"checked_at": now as u64, "vision": true},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        // glm is frontier and the only proven VL model is strong: still swap.
+        assert_eq!(
+            pick_fallback_vision(dir.path(), &none_open, "z-ai/glm-5.3-flash", true),
+            Some("qwen/qwen2.5-vl-72b".into())
+        );
+        // Unknown class for the requested model does not disable the swap.
+        assert_eq!(
+            pick_fallback_vision(dir.path(), &none_open, "vendor/unknown-model", true),
+            Some("qwen/qwen2.5-vl-72b".into())
         );
     }
 

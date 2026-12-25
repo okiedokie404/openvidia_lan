@@ -189,3 +189,30 @@ Operational note: after these commits the serving machine must run
 `./install.sh --service`; the vision swap also needs a fresh (6 h)
 `model-proof.json` entry with `vision: true` from a Check tools run on a
 VL model.
+## 11. Addendum: the vision swap was blocked by the class floor (2026-12-26)
+
+Live image traffic still ended in repeated `upstream 504: model produced no
+first byte`. The timeout swap fired only when `swap::fallback_allowed` was on
+AND `pick_fallback_vision` returned a target; the target search reused
+`get_fallback_model`, whose `let floor = rank(requested)?` returns `None` for
+an unclassified model and whose `rank(m) >= floor` excludes a proven VL model
+of a lower class. An image routed to a frontier model (for example any
+`z-ai/glm-*`) could therefore never swap to a `*-super*` VL target even with
+the toggle on: the equal-or-stronger rule, meant for text, guaranteed the 504.
+
+Fix (`swap.rs`, `forward.rs`):
+
+1. `pick_fallback_vision` no longer delegates to `get_fallback_model` for
+   image requests. Order: explicit `fallback_to` as-is, equal-or-stronger
+   within the vision-proven set (an unknown class drops the floor), then the
+   best-ranked proven VL model - no text model can serve an image, so an
+   empty vision set is still the only honest failure.
+2. The timeout swap block in `forward.rs` logs why it skipped a swap
+   (fallback off / no vision proof / no stronger class / no usable key pool),
+   so the next occurrence is diagnosable from the dashboard log alone.
+3. Test `vision_fallback_drops_the_class_floor_before_failing` (swap.rs).
+
+Runtime checklist for the serving machine: rebuild and restart
+(`./install.sh --service`), confirm `GET /api/fallback?global=1` (with the
+control token) reports `fallback: "on"`, and keep a fresh Check tools run on
+the VL model so `model-proof.json` carries `vision: true` within 6 h.

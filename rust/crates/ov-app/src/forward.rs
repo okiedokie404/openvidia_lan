@@ -611,7 +611,8 @@ async fn forward_inner(
             // circuit opens three failures later.
             timeout_swapped = true;
             let opts = model_options::load(&st.config_dir);
-            let target = if swap::fallback_allowed(&opts, &model, strict_header(&req)) {
+            let allowed = swap::fallback_allowed(&opts, &model, strict_header(&req));
+            let target = if allowed {
                 let pool = st.pool.clone();
                 swap::pick_fallback_vision(
                     &st.config_dir,
@@ -622,8 +623,21 @@ async fn forward_inner(
             } else {
                 None
             };
+            if target.is_none() {
+                let why = if !allowed {
+                    "fallback off".to_string()
+                } else if vision_request {
+                    "no preset or passing model carries a fresh vision proof".to_string()
+                } else {
+                    "no preset or passing model of an equal or stronger class".to_string()
+                };
+                st.log(&format!("⇄ {model} read timeout without a swap: {why}"));
+            }
             if let Some(t) = target {
                 let fresh = st.pool.candidates(&t);
+                if fresh.is_empty() {
+                    st.log(&format!("⇄ {t} has no usable key pool; no swap"));
+                }
                 if !fresh.is_empty() && req.payload.as_ref().is_some_and(Value::is_object) {
                     st.log(&format!("⇄ {model} read timeout → {t}"));
                     swap = Some(Failover {
