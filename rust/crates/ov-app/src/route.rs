@@ -88,7 +88,7 @@ fn has_image_content(value: &Value) -> bool {
     }
 }
 
-fn request_has_image(body: &Value) -> bool {
+pub(crate) fn request_has_image(body: &Value) -> bool {
     ["messages", "input", "attachments"]
         .iter()
         .any(|field| body.get(*field).is_some_and(has_image_content))
@@ -463,8 +463,15 @@ pub fn choose(
     };
     let pool = st.pool.clone();
     let config_dir = st.config_dir.clone();
+    // An image request must only fall back to a model with a vision proof.
+    let vision = body.is_some_and(request_has_image);
     let equal_or_stronger = |requested: &str| {
-        crate::swap::pick_fallback(&config_dir, &|m| pool.is_model_circuit_open(m), requested)
+        crate::swap::pick_fallback_vision(
+            &config_dir,
+            &|m| pool.is_model_circuit_open(m),
+            requested,
+            vision,
+        )
     };
     let rules = Rules {
         // Proof of capability is not stored yet: a model counts as usable while its circuit is closed.

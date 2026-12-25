@@ -1465,10 +1465,12 @@ context_window = 202752` },
 }
 
 /* ── Model health ───────────────────────────── */
-function renderHealth(list) {
+function renderHealth(list, history) {
   const box = $('healthList')
   if (!box) return
   box.innerHTML = ''
+  const today = new Map((((history && history.today) || [])).map(r => [r.model, r]))
+  const week = new Map((((history && history.week) || [])).map(r => [r.model, r]))
   const models = allModels
     .filter(m => m.health && (m.health.requests > 0 || m.health.circuit_open))
     .sort((a, b) => Number(b.health.circuit_open) - Number(a.health.circuit_open) || String(a.id).localeCompare(String(b.id)))
@@ -1509,6 +1511,26 @@ function renderHealth(list) {
       badge.title = 'Repeated-shingle heuristic; open details for the raw ratio. This is a warning, not an automatic failure.'
       info.appendChild(badge)
     }
+    const dayRow = today.get(m.id)
+    const weekRow = week.get(m.id)
+    if (dayRow || weekRow) {
+      const speed = row => (row && Number.isFinite(row.tokens_per_s) ? row.tokens_per_s.toFixed(1) + ' tok/s' : null)
+      const reqs = row => (row ? row.requests + (lang === 'zh' ? ' 請求' : ' req') : null)
+      const parts = []
+      if (lang === 'zh') {
+        parts.push('今日 ' + (reqs(dayRow) || '—') + (speed(dayRow) ? ' · ' + speed(dayRow) : ''))
+        parts.push('7天 ' + (reqs(weekRow) || '—') + (speed(weekRow) ? ' · ' + speed(weekRow) : ''))
+      } else {
+        parts.push('today ' + (reqs(dayRow) || '—') + (speed(dayRow) ? ' · ' + speed(dayRow) : ''))
+        parts.push('7 days ' + (reqs(weekRow) || '—') + (speed(weekRow) ? ' · ' + speed(weekRow) : ''))
+      }
+      const hist = document.createElement('div'); hist.className = 'browser-date'
+      hist.textContent = parts.join(' · ')
+      const p50 = dayRow && Number.isFinite(dayRow.ttft_p50_s) ? 'today p50 TTFT ~' + dayRow.ttft_p50_s + 's; ' : ''
+      const p95w = weekRow && Number.isFinite(weekRow.ttft_p95_s) ? 'week p95 TTFT ~' + weekRow.ttft_p95_s + 's (bucket resolution); ' : ''
+      hist.title = p50 + p95w + 'end-to-end tok/s from the daily rollup'
+      info.appendChild(hist)
+    }
     item.appendChild(info)
     box.appendChild(item)
   }
@@ -1548,7 +1570,7 @@ async function pollHealth() {
       healthRows[m.id] = { ...(healthRows[m.id] || {}), ...merged }
       return { ...m, health: merged }
     })
-    renderHealth(healthRows)
+    renderHealth(healthRows, traffic && traffic.history)
     if (allModels.length) renderModelList()
   } catch (e) {
     const st = $('healthStatus')

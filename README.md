@@ -220,14 +220,16 @@ has reached the client.
 ### Routing
 
 A request that names a `provider/model` is never rewritten. The aliases
-`openvidia`, `claude-*`, `gpt-*` and an empty model are classified locally from
-their text: classification, extraction and short answers go to Nemotron Lightning
-or Super VL, ordinary code to Inkling, and hard work to Step 5 with Kimi K3.1 as
-the second choice. `x-openvidia-route` selects a route for one request and
-`x-openvidia-agent` filters it by agent. Within a route, models with at least five
-recent samples are ordered by reliability, then median TTFT; traffic reorders the
-listed candidates but never adds a model outside the route. Details and the route
-file format are in [docs/rust/SMART-ROUTING.md](docs/rust/SMART-ROUTING.md).
+`openvidia`, `claude-*`, `gpt-*` and an empty model are classified locally into
+route keys (`code:medium:short`, `vision:hard`, …) and served from
+`~/.config/openvidia/instradamento.json`, re-read on every decision. The listed
+order is the preference order; traffic measurements feed the dashboards and the
+health views but never reorder a route. When every listed model is unavailable
+the proxy falls back to an equal-or-stronger model and answers `503` with
+`Retry-After` when none qualifies — never a weaker model in silence.
+`x-openvidia-route` selects a route for one request and `x-openvidia-agent`
+filters it by agent. Details and the route file format are in
+[docs/rust/SMART-ROUTING.md](docs/rust/SMART-ROUTING.md).
 
 ### Rotation and timeouts
 
@@ -308,10 +310,10 @@ window or tray in this build.
 | Stats | Requests, success, rotations, cooldowns, RPM |
 | Models | Tested tools, Recent, Favorites, All, search and checks, model logos, Antigravity list scope, p95 TTFT and tokens/s from live traffic |
 | Keys | Per-key health, cooldown, RPM, add and remove |
-| Model health | Per-model reliability, p95 TTFT and tokens/s from live traffic |
+| Model health | Per-model reliability, p95 TTFT and tokens/s from live traffic, plus today and 7-day speed history |
 | Activity | Live SSE log stream |
 | Daily bench | Quality score from the daily coding bench, marked stale after 24 hours |
-| CLI Setup | Copy-paste snippets for the supported clients |
+| CLI Setup | Copy-paste snippets for the supported clients; the `openvidia` alias is the default, with a toggle to pin the snippets to the active model |
 
 The default **Tested tools** view requires fresh local evidence of streaming,
 a forced tool call and a tool-result round trip. It is evidence, not a quality
@@ -342,7 +344,9 @@ installations use the same files and schemas.
 | `cli_targets.json` | Per-client command lines used by `openvidia-rs run` |
 
 Measurements live in the data directory, not the configuration one:
-`~/.local/share/openvidia/traffic.jsonl` and `failover.jsonl` on Linux,
+`~/.local/share/openvidia/traffic.jsonl` (plus `traffic.previous.jsonl`,
+`traffic.1..6.jsonl` and the daily rollup `traffic-daily.jsonl`) and
+`failover.jsonl` on Linux,
 `%LOCALAPPDATA%\openvidia` on Windows and `~/Library/Application Support/openvidia`
 on macOS. No prompt, response text, header or key is written there.
 

@@ -108,9 +108,13 @@ An entry with an empty `agente` matches every agent; `x-openvidia-agent` filters
 the entries when it is present. The list order is the preference order; traffic
 never reorders it. A route key may use `any` as its duration
 (`reasoning:medium:any`), and a two-part key (`vision:hard`) matches every
-duration. When every listed model's circuit is open, selection tries each entry's
-equal-or-stronger fallback (from favorites or fresh passing checks) and otherwise
-returns 503 with `Retry-After`; it never silently picks a weaker model.
+duration. A request carrying image content (`image_url`, `image`,
+`input_image`, attachments) only routes to, and only falls back to, a model
+with a fresh vision proof (`model-proof.json` `vision: true`): an image must
+never land on a text-only model. When every listed model's circuit is open,
+selection tries each entry's equal-or-stronger fallback (from favorites or
+fresh passing checks) and otherwise returns 503 with `Retry-After`; it never
+silently picks a weaker model.
 
 The classifier recognizes these canonical families from keywords in `messages`,
 `input`, `instructions` and `system`, including Chinese development terms:
@@ -132,10 +136,39 @@ route. A code request without `tools` shorter than 1,500 characters is
 `code:easy:short`; agent requests with `tools` and longer code tasks are
 `code:medium:short`. Requests that match no family keep the active model.
 
+## Failover inside one request
+
+A request can swap its model before any byte reaches the client. The triggers,
+in the order they can fire:
+
+| Trigger | When | Target |
+|---|---|---|
+| `circuit` | the requested model's circuit is already open | equal-or-stronger fallback |
+| `queue` | the upstream queue deadline (503 with queue evidence) | equal-or-stronger fallback |
+| `timeout` | the read deadline expired with no first byte | equal-or-stronger fallback |
+| `not-served` | the provider answers 404 for the model | equal-or-stronger fallback |
+| `vision` | a text-only model refuses the image (400/422 naming it) | vision-proof fallback |
+
+Each trigger fires once per request, honors `X-OpenVidia-Strict-Model: 1`,
+`fallback: "off"` and explicit `fallback_to` lists, and is logged to
+`failover.jsonl`. Because a read timeout means nothing reached the client, the
+`timeout` swap replays nothing; it exists so a model that hangs (or times out
+on a large image's prefill) does not burn its full read deadline on every
+request while the circuit needs three failures to open. The `not-served` swap
+also covers a streaming chat request: only the protocol shims pre-write their
+events, and they disable replay for streaming themselves. A request that
+carries image content swaps only to a model with a fresh vision proof; with
+none available the request fails honestly instead of handing the image to a
+text-only model. That same guard applies when a text-only model answers the
+image with a 400/422 that names the image (`vision` reason); a rejection about
+the request itself, such as a context window, still returns as is.
+
 ## Traffic store
 
 Every completed client request appends one JSON line to
-`<data_dir>/traffic.jsonl` (rotated at 1 MB, one previous file kept). A line
+`<data_dir>/traffic.jsonl` (rotated at 1 MB into `traffic.previous.jsonl` and
+six older generations, `traffic.1.jsonl`..`traffic.6.jsonl`, about 8 MB of raw
+history). A line
 contains the requested and served model, provider, TTFT, total duration,
 `completion_tokens`, outcome and HTTP status. Optional content-free diagnostics
 record the provider `finish_reason`, `reasoning_tokens` when reported, and the
@@ -172,7 +205,22 @@ failure. Each row also carries a `recent` object for the last 20
 samples, the same window routing uses, so a client that shows the tab reflects a
 policy change quickly instead of waiting for 256 samples to roll over. The
 in-memory window holds the last 256 samples per model; the API does not re-read
-the file.
+the raw files for it.
+
+The same response carries a `history` object with calendar-window aggregates
+from the daily rollup `<data_dir>/traffic-daily.jsonl`: per UTC day and served
+model, one content-free row of requests, complete and `client_disconnected`
+counts, summed wall time, completion and reasoning tokens, tool calls and a TTFT
+histogram (buckets at 0.25/0.5/1/2/4/8/16/32/64 s). `history.today` and
+`history.week` (the last seven UTC days including today) expose the same shape
+as the raw-window rows, with `tokens_per_s` on the same end-to-end basis and
+TTFT percentiles at bucket resolution. The rollup is folded from raw samples as
+they arrive, rewritten at the latest every 200 records and at the first record
+of a new UTC day, and keeps 30 days. A restart never double counts: a raw sample
+at or before a row's `until_ts` is already inside the rollup and is skipped, so
+at most the records since the last rewrite are missing after a crash. This is
+the week-scale measured-speed benchmark; it feeds the dashboard only and does
+not reorder routes.
 
 `GET /ops/bench` (control token required) returns the daily quality bench from
 the Team plugin cache: `~/.cache/teamswarm/banco.json` (or

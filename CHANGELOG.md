@@ -7,11 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An image request no longer sticks to a model that answers with timeouts. A
+  read timeout (no first byte before the deadline) now swaps the request once to
+  an equal-or-stronger fallback, the same way a queue deadline already did —
+  nothing reached the client, so nothing is replayed. All swap triggers
+  (circuit, queue, timeout, 404) now refuse a target without a fresh vision
+  proof when the request carries image content, so a hanging vision model
+  degrades to an honest 503/504 instead of silently handing the image to a
+  text-only model.
+
+- Two more swap gaps closed in the same pass: the 404 swap now also covers a
+  streaming chat request (nothing is written before the upstream opens; only
+  the protocol shims pre-write events, and they disable replay for streaming
+  themselves), and a text-only model that answers an image with a 400/422
+  naming the image gets one vision-guarded swap instead of returning the
+  refusal — a rejection about the request itself (a context window, bad tools)
+  still returns as is.
+
 ### Added
+
+- Week-scale measured-speed history. Every completed request is folded into a
+  content-free daily rollup (`traffic-daily.jsonl`, 30 days) of per-model
+  requests, reliability, wall time, completion and reasoning tokens and a TTFT
+  histogram; the raw log keeps about 8 MB in seven rotated generations. The
+  dashboard Model health panel and `GET /ops/traffic` gain `history.today` and
+  `history.week` windows with end-to-end tokens/s as the benchmark. The rollup
+  feeds the dashboard only and does not reorder routes.
+
+- The dashboard CLI Setup panel has a snippet model toggle: the `openvidia`
+  alias (default, model choice stays centralized in OpenVidia) or the active
+  model (the previous per-model snippets, pinned for clients that cannot use
+  the alias). The choice is remembered in `localStorage` and localized in
+  English and Chinese.
 
 - `scripts/get.sh`: one command installs the released Linux x86_64 build (`curl -fsSL <raw URL> | sh`, add `| sh -s -- --service` for the user service). It downloads the latest release, checks the `.sha256` file, unpacks the tarball and runs its `install.sh`; nothing is installed when the checksum differs. `scripts/get.test.sh` tests it against a fake release and runs in the Shellcheck job. The README and the site show the command.
 
 ### Changed
+
+- The CLI Setup snippets default to the `openvidia` alias instead of the active
+  model, matching what `openvidia-rs setup` writes into opencode and Jcode.
 
 - On the site, a jump to a section no longer counts the header offset twice: it landed exactly on the 20% line the contents rail uses, so the rail could mark the previous section.
 
@@ -28,6 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `site/README.md`, on the export it just built.
 
 ### Fixed
+
+- `openvidia-rs setup` prints its run hints with the installed binary name
+  (`openvidia-rs run <cli>`), not the retired `openvidia` name.
 
 - The shipped systemd unit no longer sets `OPENVIDIA_HTTP2=0`. That line came
   from the Python front end and contradicted the documented default; the Rust

@@ -1,13 +1,16 @@
 //! Privacy-preserving measurements of completed client traffic. Samples contain no
 //! prompts, response content, headers or keys. The bounded JSONL log survives restarts;
-//! the in-memory window powers `/ops/traffic` and route ordering.
+//! the in-memory window powers `/ops/traffic` and route ordering. A small per-day,
+//! per-model rollup (`traffic-daily.jsonl`) keeps week-scale speed and reliability
+//! numbers without keeping raw samples that long.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +23,21 @@ const WINDOW: usize = 256;
 const ORDER_WINDOW: usize = 20;
 const MIN_ORDER_SAMPLES: usize = 5;
 const MAX_LOG_BYTES: u64 = 1_000_000;
+/// Closed raw-log files kept beside the current one: `traffic.previous.jsonl` is the
+/// newest closed file, `traffic.1.jsonl`..`traffic.6.jsonl` the older generations.
+/// Together with the current log this is about 8 MB of raw history, enough for the
+/// day-scale rollups to fold before the oldest generation is dropped.
+const HISTORY_ROTATE_FILES: usize = 6;
+/// Rewritten daily rollup at the latest after this many raw records, and whenever
+/// the first record of a new UTC day arrives, so day boundaries stay durable.
+const HISTORY_PERSIST_RECORDS: u32 = 200;
+/// Daily rollup rows older than this many UTC days are dropped on persist.
+const HISTORY_DAYS: u64 = 30;
+/// Upper edges in seconds of the TTFT histogram kept per day and model. The last
+/// bucket collects everything above the final edge.
+const TTFT_EDGES_S: [f64; 9] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+/// Histogram width: one bucket per edge plus the over-final-edge bucket.
+const TTFT_BUCKET_COUNT: usize = TTFT_EDGES_S.len() + 1;
 /// Transient per-request text used only to estimate repetition at completion.
 /// It is never written to traffic.jsonl or exposed by an API.
 const REPETITION_SAMPLE_BYTES: usize = 32 * 1024;
@@ -77,10 +95,167 @@ pub struct TrafficSample {
 #[derive(Debug)]
 pub struct TrafficStore {
     samples: Mutex<HashMap<String, VecDeque<TrafficSample>>>,
+    /// Per UTC day and served model, the rollup that survives raw-log rotation.
+    days: Mutex<BTreeMap<(String, String), DayRow>>,
+    /// Raw records folded since the last daily rollup rewrite.
+    pending: AtomicU32,
+    /// The UTC date already covered by the daily file, so the first record of a
+    /// new day forces a write and day boundaries are never lost.
+    persisted_date: Mutex<String>,
     /// Serialises the whole append (buffer, rotation, write). Two concurrent requests
     /// sharing the file used to interleave and corrupt a line of the JSONL log.
     write: Mutex<()>,
     path: PathBuf,
+    daily_path: PathBuf,
+}
+
+/// Content-free per-day, per-model aggregates: what a week-scale speed benchmark
+/// needs, with no text and small enough to rewrite whole on every persist.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct DayRow {
+    date: String,
+    model: String,
+    requests: u64,
+    complete: u64,
+    client_disconnected: u64,
+    /// Sum of every request's wall time, whatever the outcome.
+    total_s: f64,
+    /// Sum of wall time over completed requests that reported provider tokens;
+    /// the denominator of the end-to-end tokens per second.
+    token_s: f64,
+    tokens: u64,
+    reasoning_tokens: u64,
+    tool_calls: u64,
+    ttft_n: u64,
+    ttft_sum: f64,
+    /// Histogram over `TTFT_EDGES_S`: bucket `i` counts TTFTs at most `TTFT_EDGES_S[i]`,
+    /// the last bucket everything above the final edge.
+    ttft_buckets: [u64; TTFT_BUCKET_COUNT],
+    /// Highest raw-sample timestamp folded in; older raw samples are already counted.
+    until_ts: u64,
+}
+
+impl DayRow {
+    fn fold(&mut self, sample: &TrafficSample) {
+        self.requests += 1;
+        if sample.outcome == Outcome::Complete {
+            self.complete += 1;
+        }
+        if sample.outcome == Outcome::ClientDisconnected {
+            self.client_disconnected += 1;
+        }
+        self.total_s += sample.total_s;
+        if sample.outcome == Outcome::Complete {
+            if let Some(tokens) = sample.completion_tokens {
+                self.tokens += tokens;
+                self.token_s += sample.total_s;
+            }
+            self.reasoning_tokens += sample.reasoning_tokens.unwrap_or(0);
+        }
+        self.tool_calls += u64::from(sample.tool_call_count.unwrap_or(0));
+        if let Some(ttft) = sample.ttft_s {
+            self.ttft_n += 1;
+            self.ttft_sum += ttft;
+            let bucket = TTFT_EDGES_S
+                .iter()
+                .position(|edge| ttft <= *edge)
+                .unwrap_or(TTFT_EDGES_S.len());
+            self.ttft_buckets[bucket] += 1;
+        }
+        self.until_ts = self.until_ts.max(sample.ts);
+    }
+
+    /// Fold a raw sample only when the row has not counted it yet. A raw sample at
+    /// or before `until_ts` is already inside the rollup, so a restart that replays
+    /// the raw log over the persisted rollup never double counts.
+    fn fold_guarded(&mut self, sample: &TrafficSample) {
+        if sample.ts > self.until_ts {
+            self.fold(sample);
+        }
+    }
+
+    fn add(&mut self, other: &DayRow) {
+        self.date = other.date.clone();
+        self.model = other.model.clone();
+        self.requests += other.requests;
+        self.complete += other.complete;
+        self.client_disconnected += other.client_disconnected;
+        self.total_s += other.total_s;
+        self.token_s += other.token_s;
+        self.tokens += other.tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
+        self.tool_calls += other.tool_calls;
+        self.ttft_n += other.ttft_n;
+        self.ttft_sum += other.ttft_sum;
+        for (bucket, count) in self.ttft_buckets.iter_mut().zip(other.ttft_buckets) {
+            *bucket += count;
+        }
+        self.until_ts = self.until_ts.max(other.until_ts);
+    }
+
+    fn to_json(&self) -> Value {
+        let rated = self.requests.saturating_sub(self.client_disconnected);
+        json!({
+            "model": self.model,
+            "requests": self.requests,
+            "complete": self.complete,
+            "client_disconnected": self.client_disconnected,
+            "reliability": if rated == 0 { 0.0 } else { self.complete as f64 / rated as f64 },
+            "total_s": self.total_s,
+            "completion_tokens": self.tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "tokens_per_s": (self.token_s > 0.0).then_some(self.tokens as f64 / self.token_s),
+            "tokens_per_s_basis": "end_to_end_provider_completion_tokens_over_total_request_seconds",
+            "ttft_p50_s": bucket_percentile(&self.ttft_buckets, self.ttft_n, 0.50),
+            "ttft_p95_s": bucket_percentile(&self.ttft_buckets, self.ttft_n, 0.95),
+            "ttft_mean_s": (self.ttft_n > 0).then_some(self.ttft_sum / self.ttft_n as f64),
+            "tool_calls": self.tool_calls,
+        })
+    }
+}
+
+/// Percentile from the TTFT histogram, at bucket resolution: the upper edge of the
+/// first bucket that reaches the target rank. Coarser than the raw-window percentiles
+/// but computable from a week of folded days.
+fn bucket_percentile(
+    buckets: &[u64; TTFT_BUCKET_COUNT],
+    total: u64,
+    quantile: f64,
+) -> Option<f64> {
+    if total == 0 {
+        return None;
+    }
+    let target = (total as f64 * quantile).ceil() as u64;
+    let mut cumulative = 0u64;
+    for (bucket, count) in buckets.iter().enumerate() {
+        cumulative += count;
+        if cumulative >= target {
+            return Some(TTFT_EDGES_S.get(bucket).copied().unwrap_or(*TTFT_EDGES_S.last().unwrap_or(&64.0)));
+        }
+    }
+    None
+}
+
+/// UTC calendar date of a Unix timestamp, `YYYY-MM-DD`. Civil-from-days without a
+/// date dependency; leap centuries are irrelevant this side of year 4000.
+fn utc_date(ts: u64) -> String {
+    let z = (ts / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 impl TrafficStore {
@@ -89,19 +264,51 @@ impl TrafficStore {
         // would fail silently and the measurements would live only in memory.
         let _ = std::fs::create_dir_all(data_dir);
         let path = data_dir.join("traffic.jsonl");
+        let daily_path = data_dir.join("traffic-daily.jsonl");
         let mut samples: HashMap<String, VecDeque<TrafficSample>> = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            for sample in text
+        for file in raw_log_files(&path) {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                for sample in text
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<TrafficSample>(line).ok())
+                {
+                    push_sample(&mut samples, sample);
+                }
+            }
+        }
+        // The daily rollup is authoritative for the days it covers; raw samples are
+        // folded in only when newer than what a row already counted, so a restart
+        // never double counts the overlap between the raw log and the rollup.
+        let mut days: BTreeMap<(String, String), DayRow> = BTreeMap::new();
+        if let Ok(text) = std::fs::read_to_string(&daily_path) {
+            for row in text
                 .lines()
-                .filter_map(|line| serde_json::from_str::<TrafficSample>(line).ok())
+                .filter_map(|line| serde_json::from_str::<DayRow>(line).ok())
             {
-                push_sample(&mut samples, sample);
+                days.insert((row.date.clone(), row.model.clone()), row);
+            }
+        }
+        for file in raw_log_files(&path) {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                for sample in text
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<TrafficSample>(line).ok())
+                {
+                    days
+                        .entry((utc_date(sample.ts), sample.served_model.clone()))
+                        .or_default()
+                        .fold_guarded(&sample);
+                }
             }
         }
         Self {
             samples: Mutex::new(samples),
+            days: Mutex::new(days),
+            pending: AtomicU32::new(0),
+            persisted_date: Mutex::new(String::new()),
             write: Mutex::new(()),
             path,
+            daily_path,
         }
     }
 
@@ -109,11 +316,31 @@ impl TrafficStore {
         if sample.served_model.is_empty() {
             return;
         }
+        let date = utc_date(sample.ts);
         {
             let mut all = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
             push_sample(&mut all, sample.clone());
         }
+        {
+            let mut days = self.days.lock().unwrap_or_else(PoisonError::into_inner);
+            days.entry((date.clone(), sample.served_model.clone()))
+                .or_default()
+                .fold(&sample);
+        }
         self.append(&sample);
+        let pending = self.pending.fetch_add(1, Ordering::Relaxed) + 1;
+        let flush = {
+            let mut persisted = self
+                .persisted_date
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let flush = pending >= HISTORY_PERSIST_RECORDS || *persisted != date;
+            *persisted = date;
+            flush
+        };
+        if flush {
+            self.persist_days();
+        }
     }
 
     /// Append one line to the JSONL log. The line is built in memory and written with a
@@ -127,8 +354,23 @@ impl TrafficStore {
         line.push(b'\n');
         let _guard = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         if std::fs::metadata(&self.path).is_ok_and(|m| m.len() >= MAX_LOG_BYTES) {
-            let previous = self.path.with_file_name("traffic.previous.jsonl");
-            let _ = std::fs::rename(&self.path, previous);
+            // Shift the closed generations down: 5→6, 4→5, ..., previous→1, then the
+            // current log becomes the newest closed file. The oldest is dropped.
+            for generation in (1..HISTORY_ROTATE_FILES).rev() {
+                let _ = std::fs::rename(
+                    self.path.with_file_name(format!("traffic.{generation}.jsonl")),
+                    self.path
+                        .with_file_name(format!("traffic.{}.jsonl", generation + 1)),
+                );
+            }
+            let _ = std::fs::rename(
+                self.path.with_file_name("traffic.previous.jsonl"),
+                self.path.with_file_name("traffic.1.jsonl"),
+            );
+            let _ = std::fs::rename(
+                &self.path,
+                self.path.with_file_name("traffic.previous.jsonl"),
+            );
         }
         let Ok(mut file) = OpenOptions::new()
             .create(true)
@@ -177,6 +419,69 @@ impl TrafficStore {
             (None, None) => std::cmp::Ordering::Equal,
         });
         models
+    }
+
+    /// Rewrite the daily rollup from the in-memory rows, dropping days past the
+    /// retention window. Rows are content-free and small; the whole file is
+    /// rewritten because a merge would need per-row tracking for no real gain.
+    fn persist_days(&self) {
+        self.pending.store(0, Ordering::Relaxed);
+        let days = self.days.lock().unwrap_or_else(PoisonError::into_inner);
+        if days.is_empty() {
+            return;
+        }
+        let cutoff = utc_date(now_secs().saturating_sub(HISTORY_DAYS * 86_400));
+        let mut buffer: Vec<u8> = Vec::new();
+        for row in days.values() {
+            if row.date.as_str() < cutoff.as_str() {
+                continue;
+            }
+            if let Ok(mut line) = serde_json::to_vec(row) {
+                line.push(b'\n');
+                buffer.extend_from_slice(&line);
+            }
+        }
+        let _ = std::fs::write(&self.daily_path, &buffer);
+    }
+
+    /// Calendar-window aggregates from the daily rollup: today and the last seven
+    /// UTC days including today. Week-scale speed numbers, one row per model.
+    pub fn history_snapshot(&self) -> Value {
+        let now = now_secs();
+        let today = utc_date(now);
+        let week: HashSet<String> = (0..7)
+            .map(|offset| utc_date(now.saturating_sub(offset * 86_400)))
+            .collect();
+        let days = self.days.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut today_rows: BTreeMap<&str, DayRow> = BTreeMap::new();
+        let mut week_rows: BTreeMap<&str, DayRow> = BTreeMap::new();
+        for ((date, model), row) in days.iter() {
+            if date.as_str() == today.as_str() {
+                today_rows
+                    .entry(model)
+                    .or_insert_with(|| DayRow {
+                        date: date.clone(),
+                        model: model.clone(),
+                        ..DayRow::default()
+                    })
+                    .add(row);
+            }
+            if week.contains(date) {
+                week_rows
+                    .entry(model)
+                    .or_insert_with(|| DayRow {
+                        date: date.clone(),
+                        model: model.clone(),
+                        ..DayRow::default()
+                    })
+                    .add(row);
+            }
+        }
+        json!({
+            "days_kept": HISTORY_DAYS,
+            "today": today_rows.values().map(DayRow::to_json).collect::<Vec<_>>(),
+            "week": week_rows.values().map(DayRow::to_json).collect::<Vec<_>>(),
+        })
     }
 
     pub fn snapshot(&self) -> Value {
@@ -348,8 +653,21 @@ impl TrafficStore {
                 })
             })
             .collect();
-        json!({"window_per_model": WINDOW, "order_min_samples": MIN_ORDER_SAMPLES, "models": rows})
+        json!({"window_per_model": WINDOW, "order_min_samples": MIN_ORDER_SAMPLES, "models": rows, "history": self.history_snapshot()})
     }
+}
+
+/// Raw log files oldest first: the rotated generations, then the newest closed
+/// file, then the current log. Reading in this order rebuilds the in-memory
+/// window and folds the daily rollup in chronological order.
+fn raw_log_files(path: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = (1..=HISTORY_ROTATE_FILES)
+        .rev()
+        .map(|generation| path.with_file_name(format!("traffic.{generation}.jsonl")))
+        .collect();
+    files.push(path.with_file_name("traffic.previous.jsonl"));
+    files.push(path.to_path_buf());
+    files
 }
 
 fn push_sample(samples: &mut HashMap<String, VecDeque<TrafficSample>>, sample: TrafficSample) {
@@ -971,5 +1289,92 @@ mod tests {
             store.order(vec!["vendor/slow".into(), "vendor/fast".into()]),
             ["vendor/fast", "vendor/slow"]
         );
+    }
+
+    #[test]
+    fn utc_dates_come_out_right_across_leap_days() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(1_704_067_200), "2024-01-01");
+        assert_eq!(utc_date(1_709_164_800), "2024-02-29");
+        assert_eq!(utc_date(1_767_225_600), "2026-01-01");
+    }
+
+    #[test]
+    fn ttft_percentiles_from_buckets_reach_the_right_bucket() {
+        let mut row = DayRow::default();
+        for ttft in [0.1, 0.3, 3.0] {
+            let mut one = sample("vendor/model", ttft, Outcome::Complete);
+            one.ts = 1;
+            row.fold(&one);
+        }
+        assert_eq!(row.ttft_n, 3);
+        // Rank 2 of 3 lands in the 0.5 s bucket, rank 3 in the 8 s bucket.
+        assert_eq!(row.to_json()["ttft_p50_s"], json!(0.5));
+        assert_eq!(row.to_json()["ttft_p95_s"], json!(8.0));
+        let mean = row.to_json()["ttft_mean_s"].as_f64().unwrap();
+        assert!((mean - 3.4 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn history_splits_today_from_yesterday_inside_the_week() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrafficStore::load(dir.path());
+        let now = now_secs();
+        let mut yesterday = sample("vendor/fast", 1.0, Outcome::Complete);
+        yesterday.ts = now.saturating_sub(86_400);
+        store.record(yesterday);
+        let mut today = sample("vendor/fast", 1.0, Outcome::Complete);
+        today.ts = now;
+        for _ in 0..3 {
+            store.record(today.clone());
+        }
+        let history = &store.snapshot()["history"];
+        assert_eq!(history["today"][0]["requests"], 3);
+        assert_eq!(history["today"][0]["completion_tokens"], 30);
+        assert_eq!(history["today"][0]["tokens_per_s"], json!(5.0));
+        // Both days are inside the rolling week; today is also in it.
+        assert_eq!(history["week"][0]["requests"], 4);
+        let yesterday_only = utc_date(now.saturating_sub(9 * 86_400));
+        assert!(!history["week"].to_string().contains(&yesterday_only));
+    }
+
+    #[test]
+    fn a_reload_keeps_the_daily_rollup_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        {
+            let store = TrafficStore::load(dir.path());
+            let mut one = sample("vendor/model", 1.0, Outcome::Complete);
+            one.ts = now;
+            for _ in 0..205 {
+                store.record(one.clone());
+            }
+        }
+        // The rollup persisted at record 200; the raw log replays 205 samples that
+        // must all be skipped, not folded a second time.
+        let store = TrafficStore::load(dir.path());
+        let history = &store.snapshot()["history"];
+        assert_eq!(history["today"][0]["requests"], 200);
+        assert_eq!(history["week"][0]["requests"], 200);
+    }
+
+    #[test]
+    fn rotation_keeps_several_generations_and_the_rollup_stays_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let store = TrafficStore::load(dir.path());
+        let mut one = sample("vendor/model-with-a-long-name-".repeat(8).as_str(), 1.0, Outcome::Complete);
+        one.ts = now;
+        // ~500 bytes per line: two rotations at 1 MB, 4800 records total.
+        for _ in 0..4800 {
+            store.record(one.clone());
+        }
+        assert!(dir.path().join("traffic.previous.jsonl").exists());
+        assert!(dir.path().join("traffic.1.jsonl").exists());
+        drop(store);
+        let reloaded = TrafficStore::load(dir.path());
+        let history = &reloaded.snapshot()["history"];
+        assert_eq!(history["today"][0]["requests"], 4800);
+        assert_eq!(history["today"][0]["completion_tokens"], 48_000);
     }
 }

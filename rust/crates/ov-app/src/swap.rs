@@ -9,6 +9,7 @@
 use std::io::Write;
 use std::path::Path;
 
+use ov_probe::driver::ProofStore;
 use ov_probe::validation::{ValidationStore, is_valid_model_id};
 use serde_json::{Value, json};
 
@@ -51,7 +52,7 @@ const LOG_MAX_BYTES: u64 = 1_000_000;
 pub struct Failover {
     pub requested: String,
     pub served: String,
-    /// `queue`, `circuit` or `rotation`.
+    /// `queue`, `circuit`, `timeout`, `rotation`, `not-served` or `vision`.
     pub reason: &'static str,
 }
 
@@ -227,6 +228,34 @@ pub fn pick_fallback(
     get_fallback_model(&opts, &load_presets(dir), &passed, circuit_open, requested)
 }
 
+/// [`pick_fallback`] with a vision guard: when `vision_required` (the request
+/// carries image content), the target must carry a fresh vision proof. An image
+/// request must never land on a text-only model just because it shares the
+/// quality class. The user's explicit `fallback_to` list is still honored as-is.
+pub fn pick_fallback_vision(
+    dir: &Path,
+    circuit_open: &dyn Fn(&str) -> bool,
+    requested: &str,
+    vision_required: bool,
+) -> Option<String> {
+    if !vision_required {
+        return pick_fallback(dir, circuit_open, requested);
+    }
+    let opts = model_options::load(dir);
+    let proofs = ProofStore::new(dir).load(ov_probe::clock::now() as u64);
+    let sees = |m: &str| proofs.get(m).is_some_and(|p| p.vision == Some(true));
+    let passed: Vec<String> = ValidationStore::new(dir)
+        .passed()
+        .into_iter()
+        .filter(|m| sees(m))
+        .collect();
+    let presets: Vec<String> = load_presets(dir)
+        .into_iter()
+        .filter(|m| sees(m))
+        .collect();
+    get_fallback_model(&opts, &presets, &passed, circuit_open, requested)
+}
+
 /// `fallback_allowed` (`failover.py:168-177`): whether the user's settings permit a swap.
 pub fn fallback_allowed(opts: &Value, requested: &str, strict_header: Option<&str>) -> bool {
     if strict_header == Some("1") {
@@ -386,10 +415,73 @@ mod tests {
         );
     }
 
+    // A vision request must never fall back to a text-only model: without the
+    // guard the class rule alone would hand the image to gpt-oss.
+    #[test]
+    fn vision_fallback_needs_a_vision_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = ov_probe::clock::now();
+        let row = || {
+            json!({
+                "status": "passed",
+                "tested_at": ov_probe::clock::iso_utc(now),
+                "expires_at": ov_probe::clock::iso_utc(now + 3600.0),
+                "stream": true, "tool_call": true, "tool_result": true, "opencode": true,
+            })
+        };
+        std::fs::write(
+            dir.path().join("model-validation.json"),
+            json!({"schema_version": 1, "models": {
+                "openai/gpt-oss-120b": row(),
+                "qwen/qwen2.5-vl-72b": row(),
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("model-proof.json"),
+            json!({"models": {
+                "openai/gpt-oss-120b": {"checked_at": now as u64, "vision": false},
+                "qwen/qwen2.5-vl-72b": {"checked_at": now as u64, "vision": true},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        // Class rules alone would pick gpt-oss (both are "strong").
+        assert_eq!(
+            pick_fallback_vision(
+                dir.path(),
+                &none_open,
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                false
+            ),
+            Some("openai/gpt-oss-120b".into())
+        );
+        assert_eq!(
+            pick_fallback_vision(
+                dir.path(),
+                &none_open,
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                true
+            ),
+            Some("qwen/qwen2.5-vl-72b".into())
+        );
+        // No vision proof at all: no target for an image request.
+        std::fs::remove_file(dir.path().join("model-proof.json")).unwrap();
+        assert_eq!(
+            pick_fallback_vision(
+                dir.path(),
+                &none_open,
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                true
+            ),
+            None
+        );
+    }
+
     // failover.py:158-165 — the preferred model wins among passed validations.
     #[test]
-    fn preferred_validated_model_wins() {
-        let o = opts();
+    fn preferred_validated_model_wins() {        let o = opts();
         let passed = vec![
             "stepfun-ai/step-5-preview".to_string(),
             PREFERRED.to_string(),

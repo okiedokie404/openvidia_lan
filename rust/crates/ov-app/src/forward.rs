@@ -3,9 +3,13 @@
 //! provider fallback. Port of the body of `proxy_handler` in `proxy_app.py`.
 //!
 //! The automatic model swap (`swap.rs`, port of `failover.py`) happens here, exactly where
-//! `proxy_app.py:845-880` and `:960-985` do it: on an open circuit before the request and
-//! on a queue deadline after the first rotation. The `model_options.json` toggle is applied
-//! to the payload of a swapped request (`proxy_app.py:865`).
+//! `proxy_app.py:845-880` and `:960-985` do it: on an open circuit before the request, on a
+//! queue deadline after the first rotation, on a read-timeout exhaustion, on an image
+//! refused by a text-only model and on a 404. A read timeout means no byte reached the
+//! client, so the one swap replay of it is safe; the image refusal replays for the same
+//! reason (an image can only land on a model with a vision proof, see `swap.rs`).
+//! The `model_options.json` toggle is applied to the payload of a swapped request
+//! (`proxy_app.py:865`).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -25,6 +29,7 @@ use serde_json::{Value, json};
 use crate::embeddings::EmbeddingCache;
 use crate::model_options;
 use crate::pool::NativePool;
+use crate::route::request_has_image;
 use crate::routing::Routing;
 use crate::swap::{self, Failover};
 use crate::upstream::{ChatSender, Opened, OpenedBody, forwarded_from};
@@ -354,8 +359,28 @@ pub fn error_message(outcome: &Outcome, fallback: &str) -> String {
     }
 }
 
-pub fn queue_message(model: &str) -> String {
-    format!(
+/// Whether a request rejection names the image input rather than the request:
+/// a text-only model answering an image needs this signal, not the client.
+fn image_refusal(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    [
+        "image",
+        "multimodal",
+        "multi-modal",
+        "vision",
+        "modality",
+        "input_image",
+        "image_url",
+        "圖片",
+        "图片",
+        "图像",
+        "圖像",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+pub fn queue_message(model: &str) -> String {    format!(
         "{model} is queued on NVIDIA (queue deadline reached); retry in {QUEUE_RETRY_AFTER_S} seconds"
     )
 }
@@ -418,6 +443,9 @@ async fn forward_inner(
             .and_then(|p| p.get("stream"))
             .and_then(Value::as_bool)
             == Some(true);
+    // An image request must only land on a model with a vision proof — including
+    // the fallback target of a swap.
+    let vision_request = req.payload.as_ref().is_some_and(request_has_image);
     // `_rotation_phase` normalizes every JSON payload with the profile of the model
     // the client named, then re-serializes it (`responses_shim.py:259-267`). The
     // handler's own payload stays untouched, as in Python: provider fallback and
@@ -457,8 +485,12 @@ async fn forward_inner(
             refused = "fallback disabled";
         } else {
             let pool = st.pool.clone();
-            let target =
-                swap::pick_fallback(&st.config_dir, &|m| pool.is_model_circuit_open(m), &model);
+            let target = swap::pick_fallback_vision(
+                &st.config_dir,
+                &|m| pool.is_model_circuit_open(m),
+                &model,
+                vision_request,
+            );
             match target {
                 Some(t) if req.payload.as_ref().is_some_and(Value::is_object) => {
                     st.log(&format!("🔴 {model} circuit OPEN → failover to {t}"));
@@ -510,6 +542,8 @@ async fn forward_inner(
 
     let endpoints = st.breaker.candidates_or_all();
     let mut last_url = String::new();
+    // One read-timeout swap per request, like the queue-deadline swap.
+    let mut timeout_swapped = false;
     for endpoint in endpoints {
         let url = format!("{endpoint}{}", req.path);
         last_url = url.clone();
@@ -530,7 +564,12 @@ async fn forward_inner(
             let opts = model_options::load(&st.config_dir);
             let target = if swap::fallback_allowed(&opts, &model, strict_header(&req)) {
                 let pool = st.pool.clone();
-                swap::pick_fallback(&st.config_dir, &|m| pool.is_model_circuit_open(m), &model)
+                swap::pick_fallback_vision(
+                    &st.config_dir,
+                    &|m| pool.is_model_circuit_open(m),
+                    &model,
+                    vision_request,
+                )
             } else {
                 None
             };
@@ -542,6 +581,55 @@ async fn forward_inner(
                         requested: model.clone(),
                         served: t.clone(),
                         reason: "queue",
+                    });
+                    body = switch_model(st, &mut req, &t);
+                    model = t;
+                    eligible = fresh.iter().map(|(_, k)| k.clone()).collect();
+                    res = rotate_once(
+                        st,
+                        &req,
+                        &url,
+                        &model,
+                        &eligible,
+                        body.clone(),
+                        &forward_headers,
+                        streaming_chat,
+                        initial_probe,
+                    )
+                    .await;
+                }
+            }
+        } else if res.resp.is_none()
+            && res.outcome.status == Some(504)
+            && res.outcome.class.is_none()
+            && !timeout_swapped
+        {
+            // Our own read deadline expired on every attempt with no first byte:
+            // nothing reached the client, so the one swap replay of it is safe.
+            // Without this, a model that hangs (or times out on a large image's
+            // prefill) burns its full read timeout on every request until the
+            // circuit opens three failures later.
+            timeout_swapped = true;
+            let opts = model_options::load(&st.config_dir);
+            let target = if swap::fallback_allowed(&opts, &model, strict_header(&req)) {
+                let pool = st.pool.clone();
+                swap::pick_fallback_vision(
+                    &st.config_dir,
+                    &|m| pool.is_model_circuit_open(m),
+                    &model,
+                    vision_request,
+                )
+            } else {
+                None
+            };
+            if let Some(t) = target {
+                let fresh = st.pool.candidates(&t);
+                if !fresh.is_empty() && req.payload.as_ref().is_some_and(Value::is_object) {
+                    st.log(&format!("⇄ {model} read timeout → {t}"));
+                    swap = Some(Failover {
+                        requested: model.clone(),
+                        served: t.clone(),
+                        reason: "timeout",
                     });
                     body = switch_model(st, &mut req, &t);
                     model = t;
@@ -615,6 +703,68 @@ async fn forward_inner(
     if outcome.class == Some(FailureClassTag::Deterministic) {
         // The rejection states the real window ("maximum context length is N"): keep it.
         crate::compact::note_context_limit(&st.config_dir, &model, &outcome.body);
+        // An image handed to a text-only model is refused with a 400/422 that names
+        // the image, not the request. One vision-guarded swap turns that into an
+        // answer when a proven vision model exists; every other rejection (context
+        // length, bad tools, malformed body) is about the request and returns as is.
+        if vision_request
+            && image_refusal(&outcome.body)
+            && req.payload.as_ref().is_some_and(Value::is_object)
+        {
+            let opts = model_options::load(&st.config_dir);
+            let target = if swap::fallback_allowed(&opts, &model, strict_header(&req)) {
+                let pool = st.pool.clone();
+                swap::pick_fallback_vision(
+                    &st.config_dir,
+                    &|m| pool.is_model_circuit_open(m),
+                    &model,
+                    true,
+                )
+            } else {
+                None
+            };
+            if let Some(t) = target {
+                let fresh = st.pool.candidates(&t);
+                if !fresh.is_empty() {
+                    st.log(&format!("⇄ {model} refused image input → failover to {t}"));
+                    swap = Some(Failover {
+                        requested: model.clone(),
+                        served: t.clone(),
+                        reason: "vision",
+                    });
+                    body = switch_model(st, &mut req, &t);
+                    model = t;
+                    eligible = fresh.iter().map(|(_, k)| k.clone()).collect();
+                    let retried = rotate_once(
+                        st,
+                        &req,
+                        &last_url,
+                        &model,
+                        &eligible,
+                        body.clone(),
+                        &forward_headers,
+                        streaming_chat,
+                        initial_probe,
+                    )
+                    .await;
+                    if let Some((opened, key, _idx)) = retried.resp {
+                        st.breaker.mark_success(&last_url);
+                        st.success.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Forwarded {
+                            opened,
+                            claim: Claim {
+                                pool: st.pool.clone(),
+                                key,
+                            },
+                            model,
+                            provider: None,
+                            swap,
+                            permit,
+                        });
+                    }
+                }
+            }
+        }
         return Err(Failure {
             status: if last_status == 0 { 400 } else { last_status },
             body: json!({"error": error_message(&outcome, "request rejected"), "last_upstream_status": last_status}),
@@ -626,12 +776,19 @@ async fn forward_inner(
     // model: the configured fallback is exactly the answer to that, so swap to it and
     // try once more before returning the 404 to the client (13 Dec: 15.9k 404 in one
     // hour while `stepfun-ai/step-5-preview`, the configured target, was healthy).
-    if outcome.class == Some(FailureClassTag::NotServed) && req.provider_fallback && !streaming_chat
-    {
+    if outcome.class == Some(FailureClassTag::NotServed) && req.provider_fallback {
+        // Safe for streaming chat too: nothing has reached the client before the
+        // upstream opens (only the protocol shims pre-write events, and they set
+        // `provider_fallback: false` for streaming themselves).
         let opts = model_options::load(&st.config_dir);
         let target = if swap::fallback_allowed(&opts, &model, strict_header(&req)) {
             let pool = st.pool.clone();
-            swap::pick_fallback(&st.config_dir, &|m| pool.is_model_circuit_open(m), &model)
+            swap::pick_fallback_vision(
+                &st.config_dir,
+                &|m| pool.is_model_circuit_open(m),
+                &model,
+                vision_request,
+            )
         } else {
             None
         };
@@ -849,6 +1006,21 @@ async fn provider_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_refusal_matches_the_image_sentence_only() {
+        assert!(image_refusal(
+            "this model does not support image input"
+        ));
+        assert!(image_refusal("Invalid value for 'image_url'"));
+        assert!(image_refusal("multimodal inputs are not accepted"));
+        // A context window or a bad tool call is about the request, not the image.
+        assert!(!image_refusal(
+            "This model's maximum context length is 4096 tokens"
+        ));
+        assert!(!image_refusal("tools must be an array"));
+        assert!(!image_refusal(""));
+    }
 
     #[test]
     fn load_cap_never_loosens_the_static_limit() {

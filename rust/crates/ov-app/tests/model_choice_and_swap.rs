@@ -713,3 +713,124 @@ async fn a_404_without_a_fallback_is_returned_as_is() {
     .await;
     assert_eq!(status, 404, "{body}");
 }
+
+// A streaming chat request has not written a single byte before the upstream
+// opens, so the 404 swap is safe for it too (the protocol shims pre-write their
+// events and set `provider_fallback: false` for streaming themselves).
+fn chat_stream_ok(model: &str) -> ResponseTemplate {
+    let first = json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": model,
+                       "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": null}]});
+    let last = json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": model,
+                      "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(format!(
+            "data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n"
+        ))
+}
+
+#[tokio::test]
+async fn a_streaming_404_reaches_the_configured_fallback() {
+    const TARGET: &str = "stepfun-ai/step-5-preview";
+    let opts = json!({
+        "fallback": "on",
+        "per_model": {KIMI: {"fallback_to": [TARGET]}},
+    });
+    let e = env(KIMI, Some(opts), json!([KIMI])).await;
+    mount_model(
+        &e.server,
+        KIMI,
+        ResponseTemplate::new(404).set_body_string("404 page not found"),
+    )
+    .await;
+    mount_model(&e.server, TARGET, chat_stream_ok(TARGET)).await;
+    let (status, headers, _) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({
+            "model": KIMI, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers
+            .get("x-openvidia-failover")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("{KIMI} -> {TARGET}; motivo=not-served")
+    );
+}
+
+// An image handed to a text-only model comes back as a 400 that names the
+// image, not the request. With `fallback: on` and a proven vision target the
+// proxy swaps once instead of returning the refusal.
+const VL_TARGET: &str = "qwen/qwen2.5-vl-72b-instruct";
+
+fn image_request() -> Value {
+    json!({
+        "model": KIMI,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]}]
+    })
+}
+
+#[tokio::test]
+async fn an_image_refusal_swaps_to_a_vision_model() {
+    let opts = json!({
+        "fallback": "on",
+        "per_model": {KIMI: {"fallback_to": [VL_TARGET]}},
+    });
+    let e = env(KIMI, Some(opts), json!([KIMI])).await;
+    mount_model(
+        &e.server,
+        KIMI,
+        ResponseTemplate::new(422).set_body_json(
+            json!({"detail": "this model does not support image input"}),
+        ),
+    )
+    .await;
+    mount_model(&e.server, VL_TARGET, chat_ok(VL_TARGET)).await;
+    let (status, headers, body) = post(&e.built.router, "/v1/chat/completions", image_request())
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        headers
+            .get("x-openvidia-failover")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("{KIMI} -> {VL_TARGET}; motivo=vision")
+    );
+}
+
+// A rejection that is about the request (a context window, bad tools) returns
+// as is even for a request that carries an image: only the image refusal swaps.
+#[tokio::test]
+async fn a_context_refusal_never_swaps_for_an_image_request() {
+    let opts = json!({
+        "fallback": "on",
+        "per_model": {KIMI: {"fallback_to": [VL_TARGET]}},
+    });
+    let e = env(KIMI, Some(opts), json!([KIMI])).await;
+    mount_model(
+        &e.server,
+        KIMI,
+        ResponseTemplate::new(400).set_body_json(
+            json!({"detail": "This model's maximum context length is 4096 tokens"}),
+        ),
+    )
+    .await;
+    mount_model(&e.server, VL_TARGET, chat_ok(VL_TARGET)).await;
+    let (status, headers, body) = post(&e.built.router, "/v1/chat/completions", image_request())
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        headers.get("x-openvidia-failover").is_none(),
+        "a context refusal must not swap"
+    );
+}

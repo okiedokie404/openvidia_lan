@@ -40,7 +40,7 @@ const DASHBOARD: ReadonlyArray<readonly [string, string]> = [
   ['bench', 'p95 ttft and tokens per second, from live traffic'],
   ['thinking', 'resolved for the active model, plus effort'],
   ['activity', 'live sse log stream'],
-  ['cli setup', 'copy-paste snippets for the supported clients'],
+  ['cli setup', 'copy-paste snippets for the supported clients, openvidia alias first with an active-model toggle'],
 ]
 
 const API: ReadonlyArray<readonly [string, string]> = [
