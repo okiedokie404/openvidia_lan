@@ -660,6 +660,14 @@ async fn probe_one(st: &Arc<AppState>, model: &str) -> Result<ProbeOneResult, St
     let mut known = proofs.load(now as u64);
     known.insert(model.to_string(), report.proof.clone());
     let _ = proofs.save(&known);
+    if report.proof.vision == Some(false) {
+        let detail = report
+            .proof
+            .vision_detail
+            .as_deref()
+            .unwrap_or("no detail from the provider");
+        st.log(&format!("vision check refused: {model}: {detail}"));
+    }
     let proof_json = serde_json::to_value(&report.proof).unwrap_or(Value::Null);
     Ok(ProbeOneResult::Checked {
         validation: Value::Object(row),

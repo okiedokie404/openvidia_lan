@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The vision check mislabeled vision-capable models. The probe payload sent
+  `chat_template_kwargs` together with the image (several VL chat templates
+  reject that combination) over a 1x1 pixel image (some processors refuse
+  too-small images), and the provider's refusal was discarded, so a model that
+  actually accepts images read as text-only. The check now sends the plain
+  image payload first, retries once with the template arguments, uses a real
+  32x32 image, and records the refusal body: `vision_detail` in
+  `model-proof.json`, logged as `vision check refused: <model>: <detail>`.
+
 - An image request whose only vision-proven candidates are of a lower class no
   longer fails with a guaranteed 504. The equal-or-stronger floor now applies
   only inside the vision-proven set: no text model can serve an image, so when

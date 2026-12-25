@@ -116,8 +116,7 @@ impl Fail {
 const COMMON_MAX_TOKENS: u64 = 128;
 const ECHO: &str = "SOAK_OK";
 const TOOL_VALUE: &str = "SOAK_TOOL_OK";
-/// A 1x1 PNG.
-const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+/// A real 32x32 image: some vision processors refuse a 1x1 pixel as too small.
 
 fn common(model: &str, max_tokens: u64) -> Value {
     json!({
@@ -526,19 +525,39 @@ async fn climb_output(t: &dyn Transport, model: &str, opts: &ProbeOptions) -> Op
     best
 }
 
-async fn probe_vision(t: &dyn Transport, model: &str) -> Option<bool> {
-    let payload = with(
-        common(model, 16),
-        json!({"messages": [{"role": "user", "content": [
-            {"type": "text", "text": "Describe this image in one word."},
-            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{PNG_1X1}")}}
-        ]}]}),
-    );
-    match t.chat(payload).await {
-        Ok(r) if r.status == 200 => message_of(&r).ok().map(|_| true),
-        Ok(r) if matches!(r.status, 400 | 415 | 422) => Some(false),
-        _ => None,
+/// A real 32x32 image: some vision processors refuse a 1x1 pixel as too small.
+const PNG_PROBE: &str = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAvSURBVFhH7c6hAQAACMOw/f/08BwAJqKmKmnSz7LHdQAAAAAAAAAAAAAAAAAAAANUDfhqnpuFxwAAAABJRU5ErkJggg==";
+
+/// The vision check, with the refusal detail for the dashboard log. The first
+/// attempt drops `chat_template_kwargs`: several VL chat templates reject the
+/// template arguments when image content is present, which would read as "no
+/// vision" for a model that accepts images. A refusal then retries once with
+/// the standard arguments before concluding.
+async fn probe_vision(t: &dyn Transport, model: &str) -> (Option<bool>, Option<String>) {
+    let image = json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Describe this image in one word."},
+        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{PNG_PROBE}")}}
+    ]}]});
+    let mut detail = None;
+    for payload in [
+        with(json!({"model": model.to_string(), "max_tokens": 16}), image.clone()),
+        with(common(model, 16), image),
+    ] {
+        match t.chat(payload).await {
+            Ok(r) if r.status == 200 => {
+                return (message_of(&r).ok().map(|_| true), detail);
+            }
+            Ok(r) if matches!(r.status, 400 | 415 | 422) => {
+                detail = Some(String::from_utf8_lossy(&r.body).chars().take(200).collect());
+            }
+            Ok(r) => {
+                detail = Some(format!("status {}", r.status));
+                return (None, detail);
+            }
+            Err(_) => return (None, detail),
+        }
     }
+    (Some(false), detail)
 }
 
 fn speed(s: &Streamed) -> Option<f64> {
@@ -631,7 +650,9 @@ pub async fn probe_model(
         t.stage("output");
         proof.max_output_tokens = climb_output(t, model, opts).await;
         t.stage("vision");
-        proof.vision = probe_vision(t, model).await;
+        let (vision, detail) = probe_vision(t, model).await;
+        proof.vision = vision;
+        proof.vision_detail = detail;
     }
     finish(ProbeClass::Passed, None, outcome, proof)
 }
@@ -887,7 +908,9 @@ mod tests {
                 healthy(p)
             }
         });
-        assert_eq!(run(&no, "a/b").await.proof.vision, Some(false));
+        let r = run(&no, "a/b").await;
+        assert_eq!(r.proof.vision, Some(false));
+        assert!(r.proof.vision_detail.as_deref().unwrap().contains("images not supported"));
         let unknown = Mock(|p: &Value| {
             if p.to_string().contains("image_url") {
                 reply(503, json!({}))
@@ -896,6 +919,25 @@ mod tests {
             }
         });
         assert_eq!(run(&unknown, "a/b").await.proof.vision, None);
+    }
+
+    // Several VL chat templates reject `chat_template_kwargs` together with
+    // image content. The check therefore tries the plain payload first and
+    // only falls back to the template arguments before saying no.
+    #[tokio::test]
+    async fn vision_retries_without_template_arguments() {
+        let picky = Mock(|p: &Value| {
+            if p.to_string().contains("image_url") {
+                if p.get("chat_template_kwargs").is_some() {
+                    reply(422, json!({"detail": "template kwargs not allowed with images"}))
+                } else {
+                    reply(200, message("red"))
+                }
+            } else {
+                healthy(p)
+            }
+        });
+        assert_eq!(run(&picky, "a/b").await.proof.vision, Some(true));
     }
 
     // model_profiles.py:38-52 — Mistral gets no tool_choice on the tool-result turn.

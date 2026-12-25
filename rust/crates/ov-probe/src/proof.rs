@@ -57,6 +57,9 @@ pub struct Proof {
     /// Largest output (tokens) the provider's error declared or accepted.
     pub max_output_tokens: Option<u64>,
     pub vision: Option<bool>,
+    /// The provider's refusal body from the vision check, when it said no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_detail: Option<String>,
     pub ttft_ms: Option<f64>,
     pub tokens_per_s: Option<f64>,
     pub checked_at: u64,

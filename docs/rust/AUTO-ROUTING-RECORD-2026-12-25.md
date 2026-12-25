@@ -241,3 +241,27 @@ Fix:
 Immediate relief on an unrebuilt machine: `POST /api/fallback` with
 `{"fallback":"on","model":"<requested>"}` writes a per-model `on` that
 outranks the stale `off`.
+## 13. Addendum: the vision probe mislabeled VL models (2026-12-26)
+
+Batch validation showed every other probe passing while `vision` came back
+false for models known to accept images. Three probe defects, none of the
+model's:
+
+1. The payload carried `chat_template_kwargs` (`enable_thinking`) alongside
+   the image; several VL chat templates reject that combination, so the
+   refusal was about the payload, not the image.
+2. The test image was a 1x1 pixel PNG; some vision processors refuse images
+   that small.
+3. A 400/415/422 body was discarded, so the dashboard could only say
+   "vision: no" with no evidence of why.
+
+Fix (ov-probe/src/net.rs, proof.rs; ov-app/src/prober.rs):
+
+1. The check sends the plain image payload first and retries once with the
+   template arguments before concluding `vision: false`.
+2. The probe image is a real 32x32 PNG.
+3. `Proof.vision_detail` stores the truncated refusal body; `probe_one` logs
+   `vision check refused: <model>: <detail>` so the dashboard log carries the
+   provider's own reason.
+
+Test `vision_retries_without_template_arguments` covers the retry path.
