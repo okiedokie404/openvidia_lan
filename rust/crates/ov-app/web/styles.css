@@ -326,19 +326,19 @@ header{
 .bento-body-inner{padding:0 var(--nv-s-4) var(--nv-s-3)}
 
 /* ── Cella stato ─────────────────────────────── */
-.cell-status{display:flex;align-items:center;gap:var(--nv-s-3);padding:var(--nv-s-3) var(--nv-s-4)}
+.cell-status{display:flex;align-items:flex-start;gap:var(--nv-s-3);padding:var(--nv-s-3) var(--nv-s-4)}
 .cell-status::before{opacity:1}
-.indicator-dot{display:flex}
+.indicator-dot{display:flex;padding-top:5px}
 .pulse-dot{width:10px;height:10px;border-radius:50%;position:relative;background:var(--nv-text-3)}
 .pulse-dot.running{background:var(--nv-success);box-shadow:0 0 10px rgba(118,185,0,0.55)}
-.status-info{display:flex;flex-direction:column;gap:var(--nv-s-1);flex:1;min-width:0}
+.status-info{display:flex;flex-direction:column;gap:6px;flex:1;min-width:0}
 .status-label{font-family:var(--nv-font-display);font-size:var(--nv-fs-4);font-weight:700;color:var(--nv-text);letter-spacing:.02em}
 .status-meta{
   font-family:var(--nv-font-mono);font-size:var(--nv-fs-2);color:var(--nv-text-2);
   white-space:normal;overflow-wrap:anywhere
 }
 .status-meta strong{color:var(--nv-text);font-weight:600}
-.status-acts{display:flex;gap:var(--nv-s-1);flex-shrink:0}
+.status-acts{display:flex;gap:var(--nv-s-1);flex-shrink:0;align-self:flex-start;flex-wrap:wrap;justify-content:flex-end}
 
 /* ── Cella statistiche ───────────────────────── */
 .cell-stats{display:flex;align-items:center;justify-content:space-around;padding:var(--nv-s-3) var(--nv-s-4);gap:var(--nv-s-2)}
@@ -594,6 +594,9 @@ header{
 }
 
 /* ── CLI Setup ───────────────────────────────── */
+.cli-mode-row{display:flex;align-items:center;gap:var(--nv-s-2);flex-wrap:wrap;margin-bottom:var(--nv-s-2)}
+.cli-mode-label{font-size:var(--nv-fs-1);color:var(--nv-text-2)}
+.cli-mode-btn.active{background:rgba(118,185,0,0.12);border-color:var(--nv-accent);color:var(--nv-accent);font-weight:700}
 .cli-tabs{display:flex;gap:var(--nv-s-1);flex-wrap:wrap;margin-bottom:var(--nv-s-3)}
 .cli-tab{
   padding:7px 14px;background:linear-gradient(180deg,var(--nv-slot-1) 0%,var(--nv-slot-2) 100%);
@@ -687,6 +690,7 @@ header{
   .bento{grid-template-columns:repeat(2,1fr)}
   .col-span-3{grid-column:span 2}
   .col-span-4{grid-column:span 2}
+  .cell-stats{grid-column:span 2}
   header{flex-wrap:wrap}
   .hud-plates{order:3;width:100%;justify-content:flex-start}
   .theme-btn{order:2}
@@ -701,7 +705,7 @@ header{
   body{padding:var(--nv-s-2)}
   #app{max-width:100%}
   .bento{grid-template-columns:1fr}
-  .col-span-2,.col-span-3,.col-span-4{grid-column:span 1}
+  .col-span-2,.col-span-3,.col-span-4,.cell-stats{grid-column:span 1}
   .preset-grid button{min-width:85px}
   .keys-list{max-height:240px}
   .log-box{height:200px}

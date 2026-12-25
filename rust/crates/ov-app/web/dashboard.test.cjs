@@ -17,7 +17,7 @@ function dashboard(fetch) {
         _set: classes,
         add(...v) { v.forEach(x => classes.add(x)) },
         remove(...v) { v.forEach(x => classes.delete(x)) },
-        toggle(v) { const now = classes.has(v); if (now) classes.delete(v); else classes.add(v); return !now },
+        toggle(v, force) { const target = force === undefined ? !classes.has(v) : !!force; if (target) classes.add(v); else classes.delete(v); return target },
         contains(v) { return classes.has(v) }
       },
       setAttribute(k, v) { this.attrs[k] = String(v) },
@@ -55,10 +55,15 @@ function dashboard(fetch) {
   })
   const source = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8')
   vm.runInContext(source.split('/* ── Init ─')[0], context)
-  vm.runInContext('renderUsage = () => {}; const notices = []; toast = (text, level) => notices.push({text, level})', context)
+  vm.runInContext('const realRenderUsage = renderUsage; renderUsage = () => {}; const notices = []; toast = (text, level) => notices.push({text, level})', context)
   return { run: code => vm.runInContext(code, context), nodes, eventSources, selectorNodes }
 }
 const reply = (data, status = 200) => ({ ok: status < 400, status, json: async () => data, text: async () => JSON.stringify(data) })
+function textOf(node) {
+  let out = node.textContent || ''
+  for (const child of node.children || []) out += '\n' + textOf(child)
+  return out
+}
 
 for (const [action, route, variable, before, after, response] of [
   ["setModel('vendor/new')", '/api/model', 'activeModel', 'vendor/old', 'vendor/new', {ok:true, model:'vendor/new'}],
@@ -709,6 +714,71 @@ test('dashboard ships auto/fixed selection and only off/on fallback controls', (
   assert.match(html, /id="fixedModelSelect"/)
   assert.match(html, /id="applyFixedBtn"/)
   assert.doesNotMatch(html, /data-fallback="auto"/)
+  // The running panel takes three columns; the compact counters take one.
+  assert.match(html, /class="bento-cell cell-status col-span-3"/)
+  assert.match(html, /class="bento-cell cell-stats"/)
+  assert.doesNotMatch(html, /class="bento-cell cell-stats col-span-3"/)
+  // Fallback strategy appears only inside the fixed-model panel, never in auto.
+  const status = html.slice(html.indexOf('class="bento-cell cell-status'))
+  const stats = status.indexOf('class="bento-cell cell-stats"')
+  const panel = status.indexOf('id="fixedPanel"')
+  assert.ok(panel > 0 && stats > panel)
+  assert.doesNotMatch(status.slice(0, panel), /fallback-btn/)
+  assert.doesNotMatch(status.slice(stats, status.indexOf('class="bento-cell cell-models"')), /fallback-btn/)
+})
+
+test('CLI setup snippets always target the openvidia alias, not the active model', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+  // Both snippet modes are shipped behind the toggle, alias first.
+  assert.ok(html.indexOf('data-cli-mode="alias"') < html.indexOf('data-cli-mode="model"'))
+  const d = dashboard(async () => reply({}))
+  d.run("activeModel = 'vendor/current'")
+  for (const cli of ['opencode', 'codex', 'claude', 'grok', 'jcode']) {
+    d.run(`currentCli = '${cli}'; realRenderUsage()`)
+    const text = textOf(d.nodes.get('usageCode') || d.nodes.get('cliSetup'))
+    assert.match(text, /openvidia/)
+    // Model ids point at the alias, never at the active model.
+    assert.doesNotMatch(text, /vendor\/current/)
+  }
+  // The installed binary is openvidia-rs; snippets must not use the old name.
+  d.run("currentCli = 'opencode'; realRenderUsage()")
+  assert.match(textOf(d.nodes.get('usageCode')), /openvidia-rs setup/)
+  d.run("currentCli = 'codex'; realRenderUsage()")
+  assert.match(textOf(d.nodes.get('usageCode')), /openvidia-rs run codex/)
+})
+
+test('CLI snippets toggle between the openvidia alias and the active model', () => {
+  const d = dashboard(async () => reply({}))
+  d.run("activeModel = 'vendor/current'")
+  // The alias is the default mode and the snippets stay alias-pinned.
+  assert.equal(d.run('cliMode'), 'alias')
+  d.run("currentCli = 'codex'; realRenderUsage()")
+  const aliasText = textOf(d.nodes.get('usageCode'))
+  assert.match(aliasText, /codex --model openvidia/)
+  assert.doesNotMatch(aliasText, /vendor\/current/)
+  // The mode buttons exist and the alias one is active out of the box.
+  const aliasBtn = d.run('document.createElement("button")')
+  const modelBtn = d.run('document.createElement("button")')
+  aliasBtn.dataset = { cliMode: 'alias' }
+  modelBtn.dataset = { cliMode: 'model' }
+  d.selectorNodes.set('.cli-mode-btn', [aliasBtn, modelBtn])
+  d.run('renderCliMode()')
+  assert.equal(aliasBtn.classList.contains('active'), true)
+  assert.equal(modelBtn.classList.contains('active'), false)
+  // Switching to the active-model mode re-renders snippets pinned to the model.
+  d.run("setCliMode('model')")
+  assert.equal(modelBtn.classList.contains('active'), true)
+  assert.equal(aliasBtn.classList.contains('active'), false)
+  assert.equal(d.run('cliMode'), 'model')
+  d.run('realRenderUsage()')
+  const modelText = textOf(d.nodes.get('usageCode'))
+  assert.match(modelText, /vendor\/current/)
+  assert.doesNotMatch(modelText, /codex --model openvidia/)
+  // Switching back restores the alias snippets.
+  d.run("setCliMode('alias'); realRenderUsage()")
+  const back = textOf(d.nodes.get('usageCode'))
+  assert.match(back, /codex --model openvidia/)
+  assert.doesNotMatch(back, /vendor\/current/)
 })
 
 test('selection mode is loaded and switching to auto is persisted', async () => {

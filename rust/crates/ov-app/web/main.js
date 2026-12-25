@@ -196,6 +196,10 @@ const I18N = {
     fixed_no_model: 'Choose a fixed model first',
     mode_auto_toast: 'Model selection: auto routing',
     mode_fixed_toast: 'Model selection: fixed',
+    cli_mode_label: 'Snippet model',
+    cli_mode_alias: 'openvidia alias',
+    cli_mode_model: 'Active model',
+    cli_mode_tip: 'Alias (recommended): every client uses openvidia and OpenVidia picks the model per request. Active model: pin these snippets to the currently selected model for direct copy-paste.',
     fallback_label: 'Fallback',
     fallback_off: 'off (strict)',
     fallback_off_tip: 'Never failover: return 503 if the model is down',
@@ -264,6 +268,10 @@ const I18N = {
     fixed_no_model: '請先選擇固定模型',
     mode_auto_toast: '模型選擇：自動路由',
     mode_fixed_toast: '模型選擇：固定',
+    cli_mode_label: '範例模型',
+    cli_mode_alias: 'openvidia 別名',
+    cli_mode_model: '目前模型',
+    cli_mode_tip: '別名（建議）：所有 client 都用 openvidia，由 OpenVidia 依請求選模型；目前模型：把範例釘在當前選的模型上，方便直接複製貼上。',
     fallback_label: '後備',
     fallback_off: '關閉（嚴格）',
     fallback_off_tip: '不自動更換：模型故障時回傳 503',
@@ -663,7 +671,7 @@ if (fixedModelSel) fixedModelSel.addEventListener('change', loadFixedModelFallba
 let fallbackMode = 'off'
 
 document.querySelectorAll('.fallback-btn').forEach(b => {
-  b.addEventListener('click', () => setFallback(b.dataset.fallback, b.dataset.fixed === '1'))
+  b.addEventListener('click', () => setFallback(b.dataset.fallback))
 })
 
 function renderFallback() {
@@ -691,23 +699,10 @@ async function loadFixedModelFallback() {
   } catch (e) { toast(e && e.message ? e.message : 'Request failed', 'error') }
 }
 
-async function setFallback(mode, inFixedPanel) {
-  const value = mode === 'on' ? 'on' : 'off'
-  if (inFixedPanel) {
-    // The fixed panel writes its failure strategy together with the model on Apply.
-    fallbackMode = value
-    renderFallback()
-    return
-  }
-  const target = activeModel
-  try {
-    const body = { fallback: value }
-    if (target) body.model = target
-    const result = await api('POST', '/api/fallback', body)
-    fallbackMode = result && result.fallback === 'on' ? 'on' : value
-    renderFallback()
-    toast(`Fallback: ${fallbackMode}${target ? ' (' + target + ')' : ''}`, 'ok')
-  } catch (e) { toast(`Fallback change failed: ${e.message}`, 'error') }
+function setFallback(mode) {
+  // The fixed panel writes its failure strategy together with the model on Apply.
+  fallbackMode = mode === 'on' ? 'on' : 'off'
+  renderFallback()
 }
 
 /* ── Models browser ──────────────────────────── */
@@ -1320,14 +1315,42 @@ function renderCliTabs() {
   })
 }
 
+/* ── CLI snippet model mode ───────────────────
+   The openvidia alias is the default: model choice, session pinning and the
+   auto/fixed switch stay centralized in OpenVidia. "Active model" reproduces
+   the previous per-model snippets, pinned to the current model for clients
+   that cannot use the alias. The choice is remembered in localStorage. */
+let cliMode = (() => {
+  try { return localStorage.getItem('openvidia-cli-mode') === 'model' ? 'model' : 'alias' } catch (e) { return 'alias' }
+})()
+
+function renderCliMode() {
+  document.querySelectorAll('.cli-mode-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.cliMode === cliMode)
+  })
+}
+
+function setCliMode(mode) {
+  cliMode = mode === 'model' ? 'model' : 'alias'
+  try { localStorage.setItem('openvidia-cli-mode', cliMode) } catch (e) { /* storage unavailable: keep the in-memory choice */ }
+  renderCliMode()
+  renderUsage()
+}
+
+document.querySelectorAll('.cli-mode-btn').forEach(b => {
+  b.addEventListener('click', () => setCliMode(b.dataset.cliMode))
+})
+
 function renderUsage() {
-  const m = activeModel || 'openvidia'
+  // Alias mode keeps model selection centralized; active-model mode pins the
+  // snippets to the current model (the previous behaviour) for copy-paste.
+  const m = cliMode === 'model' && activeModel ? activeModel : 'openvidia'
   const baseOrigin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : 'http://localhost:1919'
   const examples = {
     opencode: {
       title: 'opencode',
       steps: [
-        { label: 'Auto-setup (opencode is the one CLI OpenVidia configures)', code: `openvidia setup` },
+        { label: 'Auto-setup (opencode is the one CLI OpenVidia configures)', code: `openvidia-rs setup` },
         { label: 'Manual: ~/.config/opencode/opencode.json', code: `{
   "provider": {
     "openvidia": {
@@ -1345,7 +1368,7 @@ function renderUsage() {
     codex: {
       title: 'Codex CLI',
       steps: [
-        { label: 'Run against the proxy (nothing is written)', code: `openvidia run codex` },
+        { label: 'Run against the proxy (nothing is written)', code: `openvidia-rs run codex` },
         { label: 'If Codex needs its own provider block: ~/.codex/config.toml', code: `model = "${m}"
 model_provider = "openvidia"
 
@@ -1369,8 +1392,8 @@ cost_output_tokens = 0` },
     claude: {
       title: 'Claude Code',
       steps: [
-        { label: 'Run against the proxy (nothing is written)', code: `openvidia run claude` },
-        { label: 'With arguments', code: `openvidia run claude -p "explain this file"` },
+        { label: 'Run against the proxy (nothing is written)', code: `openvidia-rs run claude` },
+        { label: 'With arguments', code: `openvidia-rs run claude -p "explain this file"` },
         { label: 'Equivalent by hand: one shell, no config edits', code: `ANTHROPIC_BASE_URL=${baseOrigin} \\
   ANTHROPIC_API_KEY=ignored \\
   claude --model ${m}` },
@@ -1379,7 +1402,7 @@ cost_output_tokens = 0` },
     grok: {
       title: 'Grok (xAI)',
       steps: [
-        { label: 'Run against the proxy (nothing is written)', code: `openvidia run grok` },
+        { label: 'Run against the proxy (nothing is written)', code: `openvidia-rs run grok` },
         { label: 'If Grok needs its own provider block: ~/.grok/config.toml', code: `[models]
 default = "${m}"
 
@@ -1394,7 +1417,7 @@ context_window = 128000` },
     jcode: {
       title: 'Jcode',
       steps: [
-        { label: 'Auto-setup (configures ~/.jcode/config.toml)', code: `openvidia setup` },
+        { label: 'Auto-setup (configures ~/.jcode/config.toml)', code: `openvidia-rs setup` },
         { label: 'Manual: ~/.jcode/config.toml', code: `[provider]
 default_provider = "openvidia"
 default_model = "${m}"
@@ -1421,9 +1444,9 @@ context_window = 202752` },
   if (!ex) return
   const container = $('usageCode') || $('cliSetup')
   if (!container) return
-  // s.code interpolates activeModel, which is server-persisted state. Building
-  // this as an HTML string would make a stored model name executable markup,
-  // so the whole block is assembled from nodes and text.
+  // Client configs always point at the openvidia alias, so model selection and
+  // failover stay centralized in OpenVidia regardless of activeModel. The block
+  // is assembled from nodes and text rather than HTML for safe rendering.
   container.innerHTML = ''
   const wrap = document.createElement('div'); wrap.className = 'cli-setup-content'
   const h = document.createElement('h4'); h.textContent = ex.title
@@ -1935,6 +1958,7 @@ if (payloadPreviewBtn) {
   } catch (e) { toast(e && e.message ? e.message : 'Request failed', 'error') }
   await updateRunningState()
   renderCliTabs()
+  renderCliMode()
   renderUsage()
   await pollHealth()
   await pollBench()

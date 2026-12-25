@@ -54,7 +54,7 @@
 
       <div class="bento" data-active-view="models">
         <!-- ── STATUS (cell-status) ── -->
-        <div class="bento-cell cell-status">
+        <div class="bento-cell cell-status col-span-3">
           <span class="indicator-dot" id="statusDot"><span class="pulse-dot running"></span></span>
           <div class="status-info">
             <span class="status-label" id="statusText">Running</span>
@@ -104,11 +104,6 @@
               <button class="btn btn-xs effort-btn" data-effort="high" title="Deep">high</button>
               <button class="btn btn-xs effort-btn" data-effort="max" title="Maximum">max</button>
             </span>
-            <span class="status-meta fallback-row">
-              <span data-i18n="fallback_label">Fallback</span>
-              <button class="btn btn-xs fallback-btn" data-fallback="off" type="button" data-i18n="fallback_off" data-i18n-title="fallback_off_tip" title="Never failover: return 503 if the model is down">off (strict)</button>
-              <button class="btn btn-xs fallback-btn" data-fallback="on" type="button" data-i18n="fallback_on" data-i18n-title="fallback_on_tip" title="Swap to an equal or stronger model from presets or fresh passing checks">on (equal or stronger)</button>
-            </span>
           </div>
           <div class="status-acts">
             <button class="btn btn-sm" id="stopBtn" title="Stop">Stop</button>
@@ -117,8 +112,8 @@
           </div>
         </div>
 
-        <!-- ── STATS (cell-stats, col-span-3) ── -->
-        <div class="bento-cell cell-stats col-span-3">
+        <!-- ── STATS (cell-stats) ── -->
+        <div class="bento-cell cell-stats">
           <div class="stat-mini"><span class="stat-num" id="statReqs">0</span><span class="stat-label">req</span></div>
           <div class="stat-mini"><span class="stat-num" id="statOk">0</span><span class="stat-label">ok</span></div>
           <div class="stat-mini"><span class="stat-num" id="statRots">0</span><span class="stat-label">rot</span></div>
@@ -273,6 +268,13 @@
                 <input type="checkbox" id="cloudScopeToggle" />
                 <span data-i18n="antigravity_scope">Antigravity list: favorites only</span>
               </label>
+              <div class="cli-mode-row">
+                <span class="cli-mode-label" data-i18n="cli_mode_label">Snippet model</span>
+                <div class="segmented" role="group" data-i18n-title="cli_mode_tip" title="Alias (recommended): every client uses openvidia and OpenVidia picks the model per request. Active model: pin these snippets to the currently selected model for direct copy-paste.">
+                  <button class="btn btn-xs cli-mode-btn" data-cli-mode="alias" type="button" data-i18n="cli_mode_alias">openvidia alias</button>
+                  <button class="btn btn-xs cli-mode-btn" data-cli-mode="model" type="button" data-i18n="cli_mode_model">Active model</button>
+                </div>
+              </div>
               <div class="cli-tabs" id="cliTabs"></div>
               <div class="cli-setup" id="cliSetup"></div>
               <details class="payload-preview">

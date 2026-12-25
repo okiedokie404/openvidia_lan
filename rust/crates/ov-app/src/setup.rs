@@ -368,7 +368,7 @@ pub fn setup_cmd(port: u16) -> Result<(), String> {
     println!("Other CLIs need no setup — run them against the proxy on demand:");
     for name in crate::run::cli_targets(port, &crate::config::config_dir()).keys() {
         if name != "opencode" && name != "jcode" {
-            println!("  openvidia run {name}");
+            println!("  openvidia-rs run {name}");
         }
     }
     Ok(())
