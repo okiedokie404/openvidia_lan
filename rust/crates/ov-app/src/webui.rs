@@ -427,6 +427,17 @@ async fn effort_set(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
 }
 
 async fn fallback_get(State(st): State<Arc<AppState>>, uri: axum::http::Uri) -> Response {
+    let global = crate::guard::query_param(uri.query(), "global").as_deref() == Some("1");
+    if global {
+        // The auto-mode toggle reads and writes the global default: routing sends
+        // requests to many models, so a per-model setting would cover one model only.
+        let opts = crate::model_options::load(&st.config_dir);
+        let value = match opts.get("fallback").and_then(Value::as_str) {
+            Some("on") | Some("auto") => "on",
+            _ => "off",
+        };
+        return json_response(200, json!({"global": true, "fallback": value}));
+    }
     let model = crate::guard::query_param(uri.query(), "model")
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| active(&st));
@@ -463,10 +474,14 @@ async fn fallback_set(State(st): State<Arc<AppState>>, body: Bytes) -> Response 
             );
         }
     };
-    let model = v
-        .get("model")
-        .and_then(Value::as_str)
-        .map_or_else(|| active(&st), str::to_string);
+    let model = if v.get("global").and_then(Value::as_bool) == Some(true) {
+        // Global default: every model not carrying its own per-model fallback.
+        String::new()
+    } else {
+        v.get("model")
+            .and_then(Value::as_str)
+            .map_or_else(|| active(&st), str::to_string)
+    };
     if crate::model_options::write_setting(&st.config_dir, &model, "fallback", value, "").is_err() {
         return json_response(
             200,

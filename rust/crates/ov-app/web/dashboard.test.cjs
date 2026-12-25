@@ -740,13 +740,15 @@ test('dashboard ships auto/fixed selection and only off/on fallback controls', (
   assert.match(html, /class="bento-cell cell-status col-span-3"/)
   assert.match(html, /class="bento-cell cell-stats"/)
   assert.doesNotMatch(html, /class="bento-cell cell-stats col-span-3"/)
-  // Fallback strategy appears only inside the fixed-model panel, never in auto.
+  // The fallback row is visible in both modes, outside the fixed panel.
   const status = html.slice(html.indexOf('class="bento-cell cell-status'))
   const stats = status.indexOf('class="bento-cell cell-stats"')
   const panel = status.indexOf('id="fixedPanel"')
   assert.ok(panel > 0 && stats > panel)
-  assert.doesNotMatch(status.slice(0, panel), /fallback-btn/)
-  assert.doesNotMatch(status.slice(stats, status.indexOf('class="bento-cell cell-models"')), /fallback-btn/)
+  const fallbackRow = status.indexOf('class="status-meta fallback-row"')
+  assert.ok(fallbackRow > 0 && fallbackRow < panel, 'fallback row outside the fixed panel')
+  assert.match(status.slice(0, panel), /data-fallback="on"/)
+  assert.match(status.slice(0, panel), /data-fallback="off"/)
 })
 
 test('CLI setup snippets always target the openvidia alias, not the active model', () => {
@@ -824,7 +826,7 @@ test('selection mode is loaded and switching to auto is persisted', async () => 
   assert.match(d.nodes.get('selectionStatus').textContent, /Auto routing/)
 })
 
-test('fixed model panel applies the model, failure strategy and mode together', async () => {
+test('fixed model panel applies the model and mode together; fallback is the global toggle', async () => {
   const calls = []
   const d = dashboard(async (url, options) => {
     const body = options.body ? JSON.parse(options.body) : null
@@ -835,33 +837,37 @@ test('fixed model panel applies the model, failure strategy and mode together', 
     return reply({})
   })
   d.run("activeModel = 'vendor/old'; allModels = [{id:'vendor/old'},{id:'vendor/new'}]")
-  d.run("fixedPanelOpen = true; fallbackMode = 'on'; openFixedPanel()")
+  d.run("fixedPanelOpen = true; openFixedPanel()")
   const sel = d.nodes.get('fixedModelSelect')
   assert.equal(sel.value, 'vendor/old')
   sel.value = 'vendor/new'
   await d.run('applyFixedSelection()')
-  assert.deepEqual(calls.slice(0, 3).map(c => c.url), ['/api/model', '/api/fallback', '/api/selection-mode'])
+  assert.deepEqual(calls.slice(0, 2).map(c => c.url), ['/api/model', '/api/selection-mode'])
   assert.equal(calls[0].body.model, 'vendor/new')
-  assert.equal(calls[1].body.fallback, 'on')
-  assert.equal(calls[1].body.model, 'vendor/new')
-  assert.equal(calls[2].body.mode, 'fixed')
+  assert.equal(calls[1].body.mode, 'fixed')
   assert.equal(d.run('activeModel'), 'vendor/new')
   assert.equal(d.run('selectionMode'), 'fixed')
   assert.equal(d.run('fixedPanelOpen'), false)
   assert.match(d.nodes.get('selectionStatus').textContent, /Fixed: vendor\/new/)
 })
 
-test('fixed model selector loads the chosen model failure strategy', async () => {
+test('the fallback toggle writes the global default immediately', async () => {
   const calls = []
-  const d = dashboard(async url => {
-    calls.push(url)
-    if (url.startsWith('/api/fallback?model=')) return reply({ model: 'vendor/new', fallback: 'on' })
+  const d = dashboard(async (url, options) => {
+    const body = options.body ? JSON.parse(options.body) : null
+    calls.push({ url, body })
+    if (url === '/api/fallback') return reply({ ok: true, model: '', fallback: body.fallback })
     return reply({})
   })
+  const btn = d.run('document.createElement("button")')
+  btn.dataset = { fallback: 'on' }
+  d.selectorNodes.set('.fallback-btn', [btn])
   d.run("fallbackMode = 'off'")
-  const sel = d.nodes.get('fixedModelSelect')
-  sel.value = 'vendor/new'
-  await sel._listeners.change[0]()
-  assert.equal(calls[0], '/api/fallback?model=vendor%2Fnew')
+  await d.run('setFallback("on")')
+  const call = calls.find(c => c.url === '/api/fallback')
+  assert.ok(call, 'the toggle posts to /api/fallback')
+  assert.equal(call.body.fallback, 'on')
+  assert.equal(call.body.global, true, 'auto mode writes the global default')
   assert.equal(d.run('fallbackMode'), 'on')
+  assert.ok(btn.classList.contains('active'))
 })

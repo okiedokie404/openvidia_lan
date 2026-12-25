@@ -187,11 +187,6 @@ const I18N = {
     selection_status_auto: 'Auto routing (default model: {model})',
     selection_status_fixed: 'Fixed: {model}',
     fixed_model_label: 'Fixed model',
-    fixed_failure_label: 'On failure',
-    fixed_failure_off: 'Strict fixed (503)',
-    fixed_failure_off_tip: 'Strict fixed: return 503 when the fixed model is unavailable',
-    fixed_failure_on: 'Equal or stronger',
-    fixed_failure_on_tip: 'Swap to an equal or stronger model from presets or fresh passing checks',
     fixed_apply: 'Apply', fixed_cancel: 'Cancel',
     fixed_no_model: 'Choose a fixed model first',
     mode_auto_toast: 'Model selection: auto routing',
@@ -202,9 +197,11 @@ const I18N = {
     cli_mode_tip: 'Alias (recommended): every client uses openvidia and OpenVidia picks the model per request. Active model: pin these snippets to the currently selected model for direct copy-paste.',
     fallback_label: 'Fallback',
     fallback_off: 'off (strict)',
-    fallback_off_tip: 'Never failover: return 503 if the model is down',
+    fallback_off_tip: 'Never swap: a failing or hanging model returns its error honestly (503/504)',
     fallback_on: 'on (equal or stronger)',
-    fallback_on_tip: 'Swap to an equal or stronger model from presets or fresh passing checks',
+    fallback_on_tip: 'On a circuit, queue, timeout, 404 or image refusal, swap to an equal-or-stronger model; image requests land only on a model with a vision proof',
+    fallback_on_toast: 'Fallback on: the proxy swaps on failure (global)',
+    fallback_off_toast: 'Fallback off: failures return honestly (global)',
   },
   zh: {
     tab_models: '模型選擇', tab_keys: 'Key 池管理', tab_monitor: '健康與日誌', tab_setup: '連線設定',
@@ -259,11 +256,6 @@ const I18N = {
     selection_status_auto: '自動路由（預設模型：{model}）',
     selection_status_fixed: '固定模型：{model}',
     fixed_model_label: '固定模型',
-    fixed_failure_label: '故障時',
-    fixed_failure_off: '嚴格固定（503）',
-    fixed_failure_off_tip: '嚴格固定：模型不可用時直接回傳 503',
-    fixed_failure_on: '自動換同級或更強',
-    fixed_failure_on_tip: '從收藏或近期通過檢測的模型中換成同級或更強模型',
     fixed_apply: '套用', fixed_cancel: '取消',
     fixed_no_model: '請先選擇固定模型',
     mode_auto_toast: '模型選擇：自動路由',
@@ -272,11 +264,13 @@ const I18N = {
     cli_mode_alias: 'openvidia 別名',
     cli_mode_model: '目前模型',
     cli_mode_tip: '別名（建議）：所有 client 都用 openvidia，由 OpenVidia 依請求選模型；目前模型：把範例釘在當前選的模型上，方便直接複製貼上。',
-    fallback_label: '後備',
+    fallback_label: '後備切換',
     fallback_off: '關閉（嚴格）',
-    fallback_off_tip: '不自動更換：模型故障時回傳 503',
+    fallback_off_tip: '不自動更換：模型故障或卡住時如實回傳錯誤（503/504）',
     fallback_on: '開啟（同級或更強）',
-    fallback_on_tip: '從收藏或近期通過檢測的模型中換成同級或更強模型',
+    fallback_on_tip: '熔斷、排隊、逾時、404 或圖片被拒時，換成同級或更強的模型；帶圖請求只會落到有視覺證明的模型',
+    fallback_on_toast: '後備開啟：故障時自動換模型（全域）',
+    fallback_off_toast: '後備關閉：故障如實回傳（全域）',
   },
 }
 
@@ -552,8 +546,8 @@ async function setEffort(effort) {
 
 /* ── Selection mode (auto routes vs fixed model) ──
    Auto follows instradamento.json route order and the equal-or-stronger
-   fallback chain. Fixed pins one model for every alias; the failure strategy
-   reuses the existing /api/fallback setting (`off` strict or `on` swap). */
+   fallback chain. Fixed pins one model for every alias; the fallback toggle
+   above (its own row, both modes) writes the global /api/fallback default. */
 function renderSelectionMode() {
   document.querySelectorAll('.mode-btn').forEach(b => {
     const active = b.dataset.mode === selectionMode
@@ -645,7 +639,6 @@ async function applyFixedSelection() {
       const result = await api('POST', '/api/model', { model })
       activeModel = result.model ?? model
     }
-    await api('POST', '/api/fallback', { fallback: fallbackMode, model })
     const r = await api('POST', '/api/selection-mode', { mode: 'fixed' })
     selectionMode = r.mode === 'auto' ? 'auto' : 'fixed'
     fixedPanelOpen = false
@@ -661,13 +654,12 @@ const applyFixedBtn = $('applyFixedBtn')
 if (applyFixedBtn) applyFixedBtn.addEventListener('click', applyFixedSelection)
 const cancelFixedBtn = $('cancelFixedBtn')
 if (cancelFixedBtn) cancelFixedBtn.addEventListener('click', closeFixedPanel)
-const fixedModelSel = $('fixedModelSelect')
-if (fixedModelSel) fixedModelSel.addEventListener('change', loadFixedModelFallback)
 
 /* ── Fallback toggle ───────────────────────────
-   When a model's circuit is open, the proxy can either failover to an equal
-   or stronger model or return 503. off = strict, on = swap. The legacy `auto`
-   value read by old configs is normalised to `on` by the server. */
+   Visible in both modes. Writes the global default (`global: true`): routing
+   sends requests to many models, so a per-model setting would cover one model
+   only. The click applies immediately; the legacy `auto` value read by old
+   configs is normalised to `on` by the server. */
 let fallbackMode = 'off'
 
 document.querySelectorAll('.fallback-btn').forEach(b => {
@@ -682,27 +674,20 @@ function renderFallback() {
 
 async function loadFallback() {
   try {
-    const r = await api('GET', '/api/fallback')
+    const r = await api('GET', '/api/fallback?global=1')
     fallbackMode = r.fallback === 'on' || r.fallback === 'auto' ? 'on' : 'off'
     renderFallback()
   } catch (e) { toast(e && e.message ? e.message : 'Request failed', 'error') }
 }
 
-async function loadFixedModelFallback() {
-  const sel = $('fixedModelSelect')
-  const model = sel && sel.value
-  if (!model) return
+async function setFallback(mode) {
+  const value = mode === 'on' ? 'on' : 'off'
   try {
-    const r = await api('GET', `/api/fallback?model=${encodeURIComponent(model)}`)
+    const r = await api('POST', '/api/fallback', { fallback: value, global: true })
     fallbackMode = r.fallback === 'on' || r.fallback === 'auto' ? 'on' : 'off'
     renderFallback()
-  } catch (e) { toast(e && e.message ? e.message : 'Request failed', 'error') }
-}
-
-function setFallback(mode) {
-  // The fixed panel writes its failure strategy together with the model on Apply.
-  fallbackMode = mode === 'on' ? 'on' : 'off'
-  renderFallback()
+    toast(t(fallbackMode === 'on' ? 'fallback_on_toast' : 'fallback_off_toast'), 'ok')
+  } catch (e) { toast(`Fallback change failed: ${e.message}`, 'error') }
 }
 
 /* ── Models browser ──────────────────────────── */
