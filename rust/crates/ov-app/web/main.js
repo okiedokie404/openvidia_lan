@@ -137,7 +137,7 @@ const I18N = {
   en: {
     tab_models: 'Models', tab_keys: 'Keys', tab_monitor: 'Health & Logs', tab_setup: 'Connect / CLI',
     sec_models: 'Models', sec_keys: 'Keys', sec_health: 'Model health', sec_activity: 'Activity',
-    sec_bench: 'Daily bench', sec_cli: 'CLI Setup', refresh_catalog: 'Refresh catalog',
+    sec_bench: 'Daily stats', sec_cli: 'CLI Setup', refresh_catalog: 'Refresh catalog',
     add_key: '+ Add Key', add_confirm: 'Add', cancel: 'Cancel', clear: 'Clear',
     antigravity_scope: 'Antigravity list: favorites only',
     search_placeholder: 'Search models…',
@@ -206,7 +206,7 @@ const I18N = {
   zh: {
     tab_models: '模型選擇', tab_keys: 'Key 池管理', tab_monitor: '健康與日誌', tab_setup: '連線設定',
     sec_models: '模型清單', sec_keys: 'API Keys', sec_health: '模型健康度', sec_activity: '即時活動日誌',
-    sec_bench: '每日品質基準', sec_cli: '客戶端連線設定', refresh_catalog: '重新整理目錄',
+    sec_bench: '每日統計', sec_cli: '客戶端連線設定', refresh_catalog: '重新整理目錄',
     add_key: '+ 新增 Key', add_confirm: '匯入', cancel: '取消', clear: '清除',
     antigravity_scope: 'Antigravity 清單：僅顯示最愛',
     search_placeholder: '搜尋模型…',
@@ -1450,12 +1450,10 @@ context_window = 202752` },
 }
 
 /* ── Model health ───────────────────────────── */
-function renderHealth(list, history) {
+function renderHealth(list) {
   const box = $('healthList')
   if (!box) return
   box.innerHTML = ''
-  const today = new Map((((history && history.today) || [])).map(r => [r.model, r]))
-  const week = new Map((((history && history.week) || [])).map(r => [r.model, r]))
   const models = allModels
     .filter(m => m.health && (m.health.requests > 0 || m.health.circuit_open))
     .sort((a, b) => Number(b.health.circuit_open) - Number(a.health.circuit_open) || String(a.id).localeCompare(String(b.id)))
@@ -1496,26 +1494,6 @@ function renderHealth(list, history) {
       badge.title = 'Repeated-shingle heuristic; open details for the raw ratio. This is a warning, not an automatic failure.'
       info.appendChild(badge)
     }
-    const dayRow = today.get(m.id)
-    const weekRow = week.get(m.id)
-    if (dayRow || weekRow) {
-      const speed = row => (row && Number.isFinite(row.tokens_per_s) ? row.tokens_per_s.toFixed(1) + ' tok/s' : null)
-      const reqs = row => (row ? row.requests + (lang === 'zh' ? ' 請求' : ' req') : null)
-      const parts = []
-      if (lang === 'zh') {
-        parts.push('今日 ' + (reqs(dayRow) || '—') + (speed(dayRow) ? ' · ' + speed(dayRow) : ''))
-        parts.push('7天 ' + (reqs(weekRow) || '—') + (speed(weekRow) ? ' · ' + speed(weekRow) : ''))
-      } else {
-        parts.push('today ' + (reqs(dayRow) || '—') + (speed(dayRow) ? ' · ' + speed(dayRow) : ''))
-        parts.push('7 days ' + (reqs(weekRow) || '—') + (speed(weekRow) ? ' · ' + speed(weekRow) : ''))
-      }
-      const hist = document.createElement('div'); hist.className = 'browser-date'
-      hist.textContent = parts.join(' · ')
-      const p50 = dayRow && Number.isFinite(dayRow.ttft_p50_s) ? 'today p50 TTFT ~' + dayRow.ttft_p50_s + 's; ' : ''
-      const p95w = weekRow && Number.isFinite(weekRow.ttft_p95_s) ? 'week p95 TTFT ~' + weekRow.ttft_p95_s + 's (bucket resolution); ' : ''
-      hist.title = p50 + p95w + 'end-to-end tok/s from the daily rollup'
-      info.appendChild(hist)
-    }
     item.appendChild(info)
     box.appendChild(item)
   }
@@ -1555,7 +1533,7 @@ async function pollHealth() {
       healthRows[m.id] = { ...(healthRows[m.id] || {}), ...merged }
       return { ...m, health: merged }
     })
-    renderHealth(healthRows, traffic && traffic.history)
+    renderHealth(healthRows)
     if (allModels.length) renderModelList()
   } catch (e) {
     const st = $('healthStatus')
@@ -1563,7 +1541,10 @@ async function pollHealth() {
   }
 }
 
-/* ── Daily bench ───────────────────────────── */
+/* ── Daily stats ──────────────────────────────
+   The panel's primary content is live traffic: today and 7-day speed and
+   reliability from the 30-day daily rollup. Rows from the nightly Team bench
+   (quality per model) follow, for models without traffic. */
 let benchByModel = new Map()
 function benchWhen(epochSeconds) {
   if (!Number.isFinite(epochSeconds)) return ''
@@ -1576,7 +1557,38 @@ function benchDate(value) {
   return new Date(t).toLocaleDateString([], { day: '2-digit', month: 'short' })
 }
 
-function renderBench(data) {
+function trafficStatRow(id, dayRow, weekRow) {
+  const item = document.createElement('div'); item.className = 'browser-item'
+  const info = document.createElement('div'); info.className = 'browser-info'
+  const name = document.createElement('span'); name.className = 'browser-name'; name.textContent = id
+  info.appendChild(name)
+  const speed = row => (row && Number.isFinite(row.tokens_per_s) ? row.tokens_per_s.toFixed(1) + ' tok/s' : null)
+  const reqs = row => (row ? row.requests + (lang === 'zh' ? ' 請求' : ' req') : null)
+  const parts = []
+  if (lang === 'zh') {
+    parts.push('今日 ' + (reqs(dayRow) || '—') + (speed(dayRow) ? ' · ' + speed(dayRow) : ''))
+    parts.push('7天 ' + (reqs(weekRow) || '—') + (speed(weekRow) ? ' · ' + speed(weekRow) : ''))
+  } else {
+    parts.push('today ' + (reqs(dayRow) || '—') + (speed(dayRow) ? ' · ' + speed(dayRow) : ''))
+    parts.push('7 days ' + (reqs(weekRow) || '—') + (speed(weekRow) ? ' · ' + speed(weekRow) : ''))
+  }
+  const detail = document.createElement('span'); detail.className = 'browser-date'
+  detail.textContent = parts.join(' · ')
+  const p50 = dayRow && Number.isFinite(dayRow.ttft_p50_s) ? 'today p50 TTFT ~' + dayRow.ttft_p50_s + 's; ' : ''
+  const p95w = weekRow && Number.isFinite(weekRow.ttft_p95_s) ? 'week p95 TTFT ~' + weekRow.ttft_p95_s + 's (bucket resolution); ' : ''
+  detail.title = p50 + p95w + 'end-to-end tok/s from the daily rollup'
+  info.appendChild(detail)
+  const rel = weekRow && Number.isFinite(weekRow.reliability) ? weekRow.reliability : (dayRow && Number.isFinite(dayRow.reliability) ? dayRow.reliability : null)
+  if (rel !== null) {
+    const badge = document.createElement('span'); badge.className = rel >= 0.98 ? 'health-badge' : 'health-badge health-slow'
+    badge.textContent = (lang === 'zh' ? '成功率 ' : 'ok ') + Math.round(rel * 100) + '%'
+    info.appendChild(badge)
+  }
+  item.appendChild(info)
+  return item
+}
+
+function renderBench(data, history) {
   const box = $('benchList')
   if (!box) return
   box.innerHTML = ''
@@ -1584,20 +1596,31 @@ function renderBench(data) {
   const ranking = (data && data.ranking) || {}
   const models = Array.isArray(data && data.models) ? data.models : []
   benchByModel = new Map(models.map(row => [row.model, row]))
-  $('benchCount').textContent = String(models.length)
+  const today = new Map((((history && history.today) || [])).map(r => [r.model, r]))
+  const week = new Map((((history && history.week) || [])).map(r => [r.model, r]))
+  const trafficIds = [...new Set([...today.keys(), ...week.keys()])]
+    .sort((a, b) => ((week.get(b) || {}).requests || 0) - ((week.get(a) || {}).requests || 0)
+      || ((today.get(b) || {}).requests || 0) - ((today.get(a) || {}).requests || 0)
+      || String(a).localeCompare(String(b)))
+  $('benchCount').textContent = String(Math.max(models.length, trafficIds.length))
   const status = $('benchStatus')
   const parts = []
   if (Number.isFinite(bench.updated_epoch_s)) parts.push(`Bench ${benchWhen(bench.updated_epoch_s)}${bench.fresh === false ? ' (stale)' : ''}`)
   else parts.push('Bench not run yet')
   if (Number.isFinite(ranking.updated_epoch_s)) parts.push(`ranking ${benchWhen(ranking.updated_epoch_s)}`)
+  if (trafficIds.length) parts.push(lang === 'zh' ? `流量統計涵蓋 ${trafficIds.length} 個模型` : `traffic history covers ${trafficIds.length} model(s)`)
   const errors = [bench.error, ranking.error].filter(Boolean)
   status.className = 'catalog-status' + (errors.length || bench.fresh === false ? ' warn' : '')
   status.textContent = parts.join(' · ') + (errors.length ? ` · ${errors.join('; ')}` : '')
-  if (!models.length) {
-    box.innerHTML = '<div class="browser-empty">No daily bench yet. The nightly job runs the Team bench on the models OpenVidia serves.</div>'
+  if (!trafficIds.length && !models.length) {
+    box.innerHTML = '<div class="browser-empty">No daily bench yet and no traffic history. Speed and reliability appear after real requests; the nightly job runs the Team bench on the models OpenVidia serves.</div>'
     return
   }
-  for (const row of models) {
+  for (const id of trafficIds) {
+    box.appendChild(trafficStatRow(id, today.get(id), week.get(id)))
+  }
+  const withTraffic = new Set(trafficIds)
+  for (const row of models.filter(m => !withTraffic.has(m.model))) {
     const item = document.createElement('div'); item.className = 'browser-item'
     const info = document.createElement('div'); info.className = 'browser-info'
     const name = document.createElement('span'); name.className = 'browser-name'; name.textContent = row.model
@@ -1624,7 +1647,11 @@ function renderBench(data) {
 
 async function pollBench() {
   try {
-    renderBench(await api('GET', '/ops/bench'))
+    const [data, traffic] = await Promise.all([
+      api('GET', '/ops/bench'),
+      api('GET', '/ops/traffic').catch(() => null)
+    ])
+    renderBench(data, traffic && traffic.history)
   } catch (e) {
     const st = $('benchStatus')
     if (st) { st.className = 'catalog-status warn'; st.textContent = `Bench unavailable: ${e.message}` }

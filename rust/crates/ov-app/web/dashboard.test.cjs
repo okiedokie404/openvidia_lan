@@ -148,9 +148,9 @@ test('traffic store adds p95 TTFT and tokens/s to model health', async () => {
   assert.equal(d.run("allModels[0].health.high_repetition_responses"), 1)
 })
 
-test('model health shows today and 7-day speed from the traffic history', async () => {
+test('daily stats shows today and 7-day speed from the traffic history', async () => {
   const d = dashboard(async url => {
-    if (url === '/api/model-health') return reply({'vendor/good': {requests: 2, success: 2, failure_rate: 0, median_ttft: 0.4, circuit_open: false, consecutive_failures: 0}})
+    if (url === '/ops/bench') return reply({ bench: { updated_epoch_s: null, fresh: null, models: 0, error: null }, ranking: { updated_epoch_s: null, fresh: null, models: 0, error: null }, models: [] })
     if (url === '/ops/traffic') return reply({
       models: [],
       history: {
@@ -161,13 +161,14 @@ test('model health shows today and 7-day speed from the traffic history', async 
     })
     return reply({})
   })
-  d.run("allModels = [{id:'vendor/good'}]")
-  await d.run('pollHealth()')
-  const row = d.nodes.get('healthList').children[0]
-  const hist = row.children[0].children[2]
-  assert.match(hist.textContent, /today 3 req · 5\.0 tok\/s/)
-  assert.match(hist.textContent, /7 days 41 req · 5\.0 tok\/s/)
-  assert.match(hist.title, /week p95 TTFT ~2s/)
+  await d.run('pollBench()')
+  assert.equal(d.nodes.get('benchCount').textContent, '1')
+  assert.match(d.nodes.get('benchStatus').textContent, /traffic history covers 1 model/)
+  const row = d.nodes.get('benchList').children[0]
+  assert.match(row.children[0].children[1].textContent, /today 3 req · 5\.0 tok\/s/)
+  assert.match(row.children[0].children[1].textContent, /7 days 41 req · 5\.0 tok\/s/)
+  assert.match(row.children[0].children[1].title, /week p95 TTFT ~2s/)
+  assert.match(row.children[0].children[2].textContent, /ok 98%/)
 })
 
 test('daily bench shows quality with its source and a stale warning', async () => {

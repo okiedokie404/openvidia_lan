@@ -246,13 +246,13 @@
         <!-- ── DAILY BENCH (quality on real tasks, not latency) ── -->
         <div class="bento-cell cell-bench col-span-4 open" data-dropdown data-view="monitor">
           <div class="bento-hd" data-toggle data-idx="05">
-            <span class="bento-ttl" data-i18n="sec_bench">Daily bench</span>
+            <span class="bento-ttl" data-i18n="sec_bench">Daily stats</span>
             <span class="bento-badge" id="benchCount">0</span>
             <span class="chevron">▸</span>
           </div>
           <div class="bento-body" data-body>
             <div class="bento-body-inner">
-              <p class="model-guidance">Quality measured on real coding tasks by the nightly Team bench. Speed and reliability come from live traffic. A result older than 24 hours is marked stale.</p>
+              <p class="model-guidance">Today and 7-day speed, reliability and TTFT from real traffic (30-day daily rollup). Quality, when the nightly Team bench has run, follows the traffic rows; a result older than 24 hours is marked stale.</p>
               <div class="catalog-status" id="benchStatus" role="status" aria-live="polite">Loading…</div>
               <div class="browser-list" id="benchList"></div>
             </div>
