@@ -1557,11 +1557,23 @@ function benchDate(value) {
   return new Date(t).toLocaleDateString([], { day: '2-digit', month: 'short' })
 }
 
+function appendModelName(info, id) {
+  // Same naming as the model list: the official catalog name with the raw id
+  // next to it; models outside the current catalog fall back to the id.
+  const m = allModels.find(x => x.id === id)
+  const officialName = typeof m?.catalog?.display_name === 'string' ? m.catalog.display_name : ''
+  const name = document.createElement('span'); name.className = 'browser-name'; name.textContent = officialName || id
+  info.appendChild(name)
+  if (officialName && officialName !== id) {
+    const sub = document.createElement('span'); sub.className = 'browser-id'; sub.textContent = id
+    info.appendChild(sub)
+  }
+}
+
 function trafficStatRow(id, dayRow, weekRow) {
   const item = document.createElement('div'); item.className = 'browser-item'
   const info = document.createElement('div'); info.className = 'browser-info'
-  const name = document.createElement('span'); name.className = 'browser-name'; name.textContent = id
-  info.appendChild(name)
+  appendModelName(info, id)
   const speed = row => (row && Number.isFinite(row.tokens_per_s) ? row.tokens_per_s.toFixed(1) + ' tok/s' : null)
   const reqs = row => (row ? row.requests + (lang === 'zh' ? ' 請求' : ' req') : null)
   const parts = []
@@ -1623,8 +1635,7 @@ function renderBench(data, history) {
   for (const row of models.filter(m => !withTraffic.has(m.model))) {
     const item = document.createElement('div'); item.className = 'browser-item'
     const info = document.createElement('div'); info.className = 'browser-info'
-    const name = document.createElement('span'); name.className = 'browser-name'; name.textContent = row.model
-    info.appendChild(name)
+    appendModelName(info, row.model)
     const detail = document.createElement('span'); detail.className = 'browser-date'
     const quality = Number.isFinite(row.quality) ? `quality ${row.quality.toFixed(2)}` : 'quality not measured'
     const seconds = Number.isFinite(row.seconds) ? ` · ${row.seconds}s` : ''

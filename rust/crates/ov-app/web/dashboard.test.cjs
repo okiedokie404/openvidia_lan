@@ -161,14 +161,17 @@ test('daily stats shows today and 7-day speed from the traffic history', async (
     })
     return reply({})
   })
+  d.run("allModels = [{id:'vendor/good', catalog:{display_name:'Good Model'}}]")
   await d.run('pollBench()')
   assert.equal(d.nodes.get('benchCount').textContent, '1')
   assert.match(d.nodes.get('benchStatus').textContent, /traffic history covers 1 model/)
   const row = d.nodes.get('benchList').children[0]
-  assert.match(row.children[0].children[1].textContent, /today 3 req · 5\.0 tok\/s/)
-  assert.match(row.children[0].children[1].textContent, /7 days 41 req · 5\.0 tok\/s/)
-  assert.match(row.children[0].children[1].title, /week p95 TTFT ~2s/)
-  assert.match(row.children[0].children[2].textContent, /ok 98%/)
+  assert.equal(row.children[0].children[0].textContent, 'Good Model')
+  assert.equal(row.children[0].children[1].textContent, 'vendor/good')
+  assert.match(row.children[0].children[2].textContent, /today 3 req · 5\.0 tok\/s/)
+  assert.match(row.children[0].children[2].textContent, /7 days 41 req · 5\.0 tok\/s/)
+  assert.match(row.children[0].children[2].title, /week p95 TTFT ~2s/)
+  assert.match(row.children[0].children[3].textContent, /ok 98%/)
 })
 
 test('daily bench shows quality with its source and a stale warning', async () => {

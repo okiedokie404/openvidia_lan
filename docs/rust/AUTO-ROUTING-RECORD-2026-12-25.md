@@ -139,25 +139,24 @@ combination was verified on the live machine with real client traffic.
 Report: an image-description request kept returning 504 and never switched
 models. Diagnosis from code (the dev machine holds no proxy data dir):
 
-- 
-vidia/* profiles carry a 45 s read deadline; a large image's prefill or a
+- `nvidia/*` profiles carry a 45 s read deadline; a large image's prefill or a
   hung model hits it, the engine classifies the timeout (504, class None) and
   the rotation phase stopped on the first key. In-request swap only covered
-  circuit-open, queue deadline and 404 — never the read timeout.
+  circuit-open, queue deadline and 404 - never the read timeout.
 - The 504 is deliberately not an endpoint-breaker failure; it registered one
-  	oo_slow tick per request, so entry failover needed three requests and the
-  allback option enabled (off by default).
+  `too_slow` tick per request, so entry failover needed three requests and the
+  fallback option enabled (off by default).
 
-Fix (in orward.rs, swap.rs, oute.rs):
+Fix (in `forward.rs`, `swap.rs`, `route.rs`):
 
 1. New in-request trigger: a read timeout with no first byte swaps the model
-   once (reason 	imeout). Nothing reached the client, so nothing replays.
-2. Vision guard: pick_fallback_vision filters presets and passing validations
-   by model-proof.json ision == true when the request carries image
+   once (reason `timeout`). Nothing reached the client, so nothing replays.
+2. Vision guard: `pick_fallback_vision` filters presets and passing validations
+   by `model-proof.json` `vision == true` when the request carries image
    content; wired into all swap sites and the routing fallback, so an image can
    never land on a text-only model. With no proven VL target the request fails
    honestly instead.
-3. Tests: ision_fallback_needs_a_vision_proof (swap.rs). Docs: SMART-ROUTING
+3. Tests: `vision_fallback_needs_a_vision_proof` (swap.rs). Docs: SMART-ROUTING
    "Failover inside one request", CHANGELOG Fixed.
 
 ## 10. Addendum: fallback scope and the daily stats panel (same day)
