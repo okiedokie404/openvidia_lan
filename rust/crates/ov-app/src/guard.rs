@@ -64,13 +64,18 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// First `token=` value of a query string, decoded.
-pub fn query_token(query: Option<&str>) -> Option<String> {
+/// First `<name>=` value of a query string, decoded.
+pub fn query_param(query: Option<&str>, name: &str) -> Option<String> {
     query?
         .split('&')
         .filter_map(|p| p.split_once('='))
-        .find(|(k, _)| *k == "token")
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| percent_decode(v))
+}
+
+/// First `token=` value of a query string, decoded.
+pub fn query_token(query: Option<&str>) -> Option<String> {
+    query_param(query, "token")
 }
 
 impl Guard {

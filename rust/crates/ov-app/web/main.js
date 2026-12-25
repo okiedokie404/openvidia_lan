@@ -1,6 +1,8 @@
 let theme = localStorage.getItem('openvidia-theme') || 'dark'
 let keys = []
 let activeModel = ''
+let selectionMode = 'auto'
+let fixedPanelOpen = false
 let allModels = []
 let presets = []
 let proofsByModel = new Map()
@@ -178,6 +180,27 @@ const I18N = {
     explain_fast: 'Fast first token and steady speed — great for interactive coding & chat.',
     explain_slow: 'Slow first token (thinking or queue) — better for deep reasoning tasks.',
     explain_steady: 'Verified tools & streaming — steady everyday performance.',
+    selection_label: 'Model selection',
+    mode_auto: 'Auto', mode_fixed: 'Fixed model',
+    mode_auto_tip: 'Classify each alias request and follow the instradamento.json route order',
+    mode_fixed_tip: 'Use one fixed model for every client alias',
+    selection_status_auto: 'Auto routing (default model: {model})',
+    selection_status_fixed: 'Fixed: {model}',
+    fixed_model_label: 'Fixed model',
+    fixed_failure_label: 'On failure',
+    fixed_failure_off: 'Strict fixed (503)',
+    fixed_failure_off_tip: 'Strict fixed: return 503 when the fixed model is unavailable',
+    fixed_failure_on: 'Equal or stronger',
+    fixed_failure_on_tip: 'Swap to an equal or stronger model from presets or fresh passing checks',
+    fixed_apply: 'Apply', fixed_cancel: 'Cancel',
+    fixed_no_model: 'Choose a fixed model first',
+    mode_auto_toast: 'Model selection: auto routing',
+    mode_fixed_toast: 'Model selection: fixed',
+    fallback_label: 'Fallback',
+    fallback_off: 'off (strict)',
+    fallback_off_tip: 'Never failover: return 503 if the model is down',
+    fallback_on: 'on (equal or stronger)',
+    fallback_on_tip: 'Swap to an equal or stronger model from presets or fresh passing checks',
   },
   zh: {
     tab_models: '模型選擇', tab_keys: 'Key 池管理', tab_monitor: '健康與日誌', tab_setup: '連線設定',
@@ -225,6 +248,27 @@ const I18N = {
     explain_fast: '首字快且生成流暢，適合日常寫程式與即時對話。',
     explain_slow: '首字等待較久（深度思考或排隊中），適合複雜推理任務。',
     explain_steady: '已通過工具與串流驗證，表現穩定。',
+    selection_label: '模型選擇',
+    mode_auto: '自動', mode_fixed: '固定模型',
+    mode_auto_tip: '依請求內容分類並照 instradamento.json 的 route 順序選模型',
+    mode_fixed_tip: '所有客戶端 alias 都使用同一個固定模型',
+    selection_status_auto: '自動路由（預設模型：{model}）',
+    selection_status_fixed: '固定模型：{model}',
+    fixed_model_label: '固定模型',
+    fixed_failure_label: '故障時',
+    fixed_failure_off: '嚴格固定（503）',
+    fixed_failure_off_tip: '嚴格固定：模型不可用時直接回傳 503',
+    fixed_failure_on: '自動換同級或更強',
+    fixed_failure_on_tip: '從收藏或近期通過檢測的模型中換成同級或更強模型',
+    fixed_apply: '套用', fixed_cancel: '取消',
+    fixed_no_model: '請先選擇固定模型',
+    mode_auto_toast: '模型選擇：自動路由',
+    mode_fixed_toast: '模型選擇：固定',
+    fallback_label: '後備',
+    fallback_off: '關閉（嚴格）',
+    fallback_off_tip: '不自動更換：模型故障時回傳 503',
+    fallback_on: '開啟（同級或更強）',
+    fallback_on_tip: '從收藏或近期通過檢測的模型中換成同級或更強模型',
   },
 }
 
@@ -253,6 +297,7 @@ function applyLang(l) {
     renderModelList()
     renderRankings()
   }
+  if (typeof renderSelectionMode === 'function') renderSelectionMode()
   if (typeof renderProbeStatus === 'function' && lastProbeStatus) renderProbeStatus(lastProbeStatus)
 }
 const langBtn = $('langToggle')
@@ -417,6 +462,7 @@ async function setModel(id) {
     const result = await api('POST', '/api/model', { model: id })
     activeModel = result.model ?? id
     renderCatalogStatus()
+    renderSelectionMode()
     renderModelList(); renderUsage()
     await Promise.all([loadThinking(), loadEffort(), loadFallback()])
     toast(`Model: ${activeModel || 'none'}`, 'ok')
@@ -428,6 +474,7 @@ async function loadModel() {
   loadThinking()
   loadEffort()
   loadFallback()
+  loadSelectionMode()
 }
 
 document.querySelectorAll('.think-btn').forEach(b => {
@@ -495,13 +542,128 @@ async function setEffort(effort) {
   } catch (e) { toast(`Effort change failed: ${e.message}`, 'error') }
 }
 
+/* ── Selection mode (auto routes vs fixed model) ──
+   Auto follows instradamento.json route order and the equal-or-stronger
+   fallback chain. Fixed pins one model for every alias; the failure strategy
+   reuses the existing /api/fallback setting (`off` strict or `on` swap). */
+function renderSelectionMode() {
+  document.querySelectorAll('.mode-btn').forEach(b => {
+    const active = b.dataset.mode === selectionMode
+    b.classList.toggle('active', active)
+    b.classList.toggle('pending', fixedPanelOpen && selectionMode !== 'fixed' && b.dataset.mode === 'fixed')
+  })
+  const panel = $('fixedPanel')
+  if (panel) panel.classList.toggle('hidden', !fixedPanelOpen)
+  const status = $('selectionStatus')
+  if (status) {
+    const model = activeModel || 'none'
+    status.textContent = selectionMode === 'fixed'
+      ? t('selection_status_fixed').replace('{model}', model)
+      : t('selection_status_auto').replace('{model}', model)
+  }
+}
+
+async function loadSelectionMode() {
+  try {
+    const r = await api('GET', '/api/selection-mode')
+    selectionMode = r.mode === 'fixed' ? 'fixed' : 'auto'
+  } catch (e) { toast(e && e.message ? e.message : 'Request failed', 'error') }
+  fixedPanelOpen = selectionMode === 'fixed'
+  renderSelectionMode()
+  if (fixedPanelOpen) renderFixedModelOptions()
+}
+
+document.querySelectorAll('.mode-btn').forEach(b => {
+  b.addEventListener('click', () => selectMode(b.dataset.mode))
+})
+
+async function selectMode(mode) {
+  if (mode === 'fixed') {
+    openFixedPanel()
+    return
+  }
+  if (mode !== 'auto') return
+  try {
+    const r = await api('POST', '/api/selection-mode', { mode: 'auto' })
+    selectionMode = r.mode === 'fixed' ? 'fixed' : 'auto'
+    fixedPanelOpen = false
+    renderSelectionMode()
+    toast(t('mode_auto_toast'), 'ok')
+  } catch (e) { toast(`Selection mode change failed: ${e.message}`, 'error') }
+}
+
+function renderFixedModelOptions() {
+  const sel = $('fixedModelSelect')
+  if (!sel) return
+  const previous = sel.value
+  const ids = allModels
+    .filter(m => m.id && m.id !== 'openvidia' && !m.unavailable)
+    .map(m => m.id)
+  if (activeModel && !ids.includes(activeModel)) ids.unshift(activeModel)
+  if (!ids.length && activeModel) ids.push(activeModel)
+  sel.innerHTML = ''
+  for (const id of ids) {
+    const opt = document.createElement('option')
+    opt.value = id
+    opt.textContent = id
+    sel.appendChild(opt)
+  }
+  if (previous && ids.includes(previous)) sel.value = previous
+  else if (activeModel && ids.includes(activeModel)) sel.value = activeModel
+  else if (ids.length) sel.value = ids[0]
+}
+
+function openFixedPanel() {
+  fixedPanelOpen = true
+  const sel = $('fixedModelSelect')
+  if (sel) sel.value = activeModel || ''
+  renderFixedModelOptions()
+  renderFallback()
+  renderSelectionMode()
+  if (sel && sel.focus) sel.focus()
+}
+
+function closeFixedPanel() {
+  fixedPanelOpen = false
+  renderSelectionMode()
+}
+
+async function applyFixedSelection() {
+  const sel = $('fixedModelSelect')
+  const model = (sel && sel.value) || activeModel
+  if (!model) { toast(t('fixed_no_model'), 'error'); return }
+  try {
+    if (model !== activeModel) {
+      const result = await api('POST', '/api/model', { model })
+      activeModel = result.model ?? model
+    }
+    await api('POST', '/api/fallback', { fallback: fallbackMode, model })
+    const r = await api('POST', '/api/selection-mode', { mode: 'fixed' })
+    selectionMode = r.mode === 'auto' ? 'auto' : 'fixed'
+    fixedPanelOpen = false
+    renderSelectionMode()
+    renderCatalogStatus()
+    renderModelList(); renderUsage()
+    await Promise.all([loadThinking(), loadEffort(), loadFallback()])
+    toast(`${t('mode_fixed_toast')}: ${activeModel}`, 'ok')
+  } catch (e) { toast(`Fixed model change failed: ${e.message}`, 'error') }
+}
+
+const applyFixedBtn = $('applyFixedBtn')
+if (applyFixedBtn) applyFixedBtn.addEventListener('click', applyFixedSelection)
+const cancelFixedBtn = $('cancelFixedBtn')
+if (cancelFixedBtn) cancelFixedBtn.addEventListener('click', closeFixedPanel)
+const fixedModelSel = $('fixedModelSelect')
+if (fixedModelSel) fixedModelSel.addEventListener('change', loadFixedModelFallback)
+
 /* ── Fallback toggle ───────────────────────────
-   When a model's circuit is open, the proxy can either failover to the
-   next healthy preset or return 503. off = never failover, on = always. */
+   When a model's circuit is open, the proxy can either failover to an equal
+   or stronger model or return 503. off = strict, on = swap. The legacy `auto`
+   value read by old configs is normalised to `on` by the server. */
 let fallbackMode = 'off'
 
 document.querySelectorAll('.fallback-btn').forEach(b => {
-  b.addEventListener('click', () => setFallback(b.dataset.fallback))
+  b.addEventListener('click', () => setFallback(b.dataset.fallback, b.dataset.fixed === '1'))
 })
 
 function renderFallback() {
@@ -513,17 +675,38 @@ function renderFallback() {
 async function loadFallback() {
   try {
     const r = await api('GET', '/api/fallback')
-    fallbackMode = r.fallback || 'off'
+    fallbackMode = r.fallback === 'on' || r.fallback === 'auto' ? 'on' : 'off'
     renderFallback()
   } catch (e) { toast(e && e.message ? e.message : 'Request failed', 'error') }
 }
 
-async function setFallback(mode) {
+async function loadFixedModelFallback() {
+  const sel = $('fixedModelSelect')
+  const model = sel && sel.value
+  if (!model) return
   try {
-    await api('POST', '/api/fallback', { fallback: mode })
-    fallbackMode = mode
+    const r = await api('GET', `/api/fallback?model=${encodeURIComponent(model)}`)
+    fallbackMode = r.fallback === 'on' || r.fallback === 'auto' ? 'on' : 'off'
     renderFallback()
-    toast(`Fallback: ${mode}${activeModel ? ' (' + activeModel + ')' : ''}`, 'ok')
+  } catch (e) { toast(e && e.message ? e.message : 'Request failed', 'error') }
+}
+
+async function setFallback(mode, inFixedPanel) {
+  const value = mode === 'on' ? 'on' : 'off'
+  if (inFixedPanel) {
+    // The fixed panel writes its failure strategy together with the model on Apply.
+    fallbackMode = value
+    renderFallback()
+    return
+  }
+  const target = activeModel
+  try {
+    const body = { fallback: value }
+    if (target) body.model = target
+    const result = await api('POST', '/api/fallback', body)
+    fallbackMode = result && result.fallback === 'on' ? 'on' : value
+    renderFallback()
+    toast(`Fallback: ${fallbackMode}${target ? ' (' + target + ')' : ''}`, 'ok')
   } catch (e) { toast(`Fallback change failed: ${e.message}`, 'error') }
 }
 
@@ -626,6 +809,7 @@ function renderFilters() {
 function renderCatalogStatus() {
   const absent = catalogLoaded && activeModel && !allModels.some(m => m.id === activeModel)
   $('activeModelDisplay').textContent = (activeModel || 'none') + (absent ? ' : unavailable in catalog' : '')
+  renderSelectionMode()
   const status = $('catalogStatus')
   status.className = `catalog-status${catalogError || absent ? ' warn' : ''}`
   const freshness = catalogRefreshedAt ? `Catalog refreshed ${catalogRefreshedAt.toLocaleTimeString()}` : 'Catalog not loaded'

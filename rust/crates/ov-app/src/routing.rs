@@ -2,12 +2,13 @@
 //!
 //! ```json
 //! {"creato": "...", "fonti": ["..."],
-//!  "rotte": {"codice:medio:breve": [{"agente": "x", "modello": "a/b", "punti": 7.5, "secondi": 12}]}}
+//!  "rotte": {"code:medium:short": [{"agente": "x", "modello": "a/b", "punti": 7.5, "secondi": 12}]}}
 //! ```
 //!
-//! A route key is `<tipo>:<facile|medio|difficile>:<breve|lunga>`. `punti` and
-//! `secondi` are numbers or absent, never null. The list order in the file is the
-//! preference order; OpenVidia reads the file and never writes it.
+//! A route key is `<kind>:<easy|medium|hard>:<short|long>`; the historical
+//! Italian names are accepted as aliases. `punti` and `secondi` are numbers or
+//! absent, never null. The list order in the file is the preference order;
+//! OpenVidia reads the file and never writes it.
 
 use serde_json::Value;
 
@@ -28,7 +29,32 @@ pub struct Routing {
 }
 
 pub fn route_key(tipo: &str, difficolta: &str, durata: &str) -> String {
-    format!("{tipo}:{difficolta}:{durata}")
+    canonical_key(&format!("{tipo}:{difficolta}:{durata}"))
+}
+
+/// Canonical English route key. The historical Italian names (`codice:medio:breve`)
+/// remain accepted as aliases in the route file, manual headers and old configs.
+pub fn canonical_key(key: &str) -> String {
+    key.split(':')
+        .map(|part| {
+            let trimmed = part.trim();
+            match trimmed.to_ascii_lowercase().as_str() {
+                "classificazione" | "classification" => "classification",
+                "estrazione" | "extraction" => "extraction",
+                "codice" | "code" => "code",
+                "ragionamento" | "reasoning" => "reasoning",
+                "veloce" | "quick" => "quick",
+                "visione" | "vision" => "vision",
+                "facile" | "easy" => "easy",
+                "medio" | "medium" => "medium",
+                "difficile" | "hard" => "hard",
+                "breve" | "short" => "short",
+                "lunga" | "long" => "long",
+                _ => trimmed,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 fn number(v: Option<&Value>) -> Option<f64> {
@@ -44,28 +70,41 @@ pub fn parse(text: &str) -> Routing {
     let Some(Value::Object(rotte)) = root.get("rotte") else {
         return Routing::default();
     };
-    let rotte = rotte
-        .iter()
-        .filter_map(|(key, list)| {
-            let entries: Vec<Entry> = list
-                .as_array()?
-                .iter()
-                .filter_map(|e| {
-                    Some(Entry {
-                        agente: e
-                            .get("agente")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                        modello: e.get("modello")?.as_str()?.to_string(),
-                        punti: number(e.get("punti")),
-                        secondi: number(e.get("secondi")),
-                    })
+    let mut canonical_routes: Vec<(String, Vec<Entry>)> = Vec::new();
+    for (key, list) in rotte {
+        let Some(items) = list.as_array() else {
+            continue;
+        };
+        let entries: Vec<Entry> = items
+            .iter()
+            .filter_map(|e| {
+                Some(Entry {
+                    agente: e
+                        .get("agente")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    modello: e.get("modello")?.as_str()?.to_string(),
+                    punti: number(e.get("punti")),
+                    secondi: number(e.get("secondi")),
                 })
-                .collect();
-            (!entries.is_empty()).then(|| (key.clone(), entries))
-        })
-        .collect();
+            })
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let canonical = canonical_key(key);
+        // An English key and its legacy Italian alias may coexist; merge them in
+        // file order instead of silently dropping one.
+        if let Some(index) = canonical_routes
+            .iter()
+            .position(|(k, _)| k.as_str() == canonical.as_str())
+        {
+            canonical_routes[index].1.extend(entries);
+        } else {
+            canonical_routes.push((canonical, entries));
+        }
+    }
     Routing {
         creato: root
             .get("creato")
@@ -80,7 +119,7 @@ pub fn parse(text: &str) -> Routing {
                     .collect()
             })
             .unwrap_or_default(),
-        rotte,
+        rotte: canonical_routes,
     }
 }
 
@@ -105,16 +144,45 @@ pub struct Rules<'a> {
 }
 
 impl Routing {
+    /// Exact canonical lookup. Legacy Italian keys in the file were normalised at parse time.
     pub fn entries(&self, key: &str) -> Option<&[Entry]> {
+        let key = canonical_key(key);
         self.rotte
             .iter()
-            .find(|(k, _)| k == key)
+            .find(|(k, _)| k.as_str() == key.as_str())
             .map(|(_, e)| e.as_slice())
+    }
+
+    /// Resolve a route key with the documented shorthand: `kind:level:any`
+    /// matches every duration, and `kind:level` matches every duration too
+    /// (for example `vision:hard`). Exact keys always win.
+    fn resolved_entries(&self, key: &str) -> Option<&[Entry]> {
+        if let Some(entries) = self.entries(key) {
+            return Some(entries);
+        }
+        let key = canonical_key(key);
+        let parts: Vec<&str> = key.split(':').collect();
+        if parts.len() == 3 {
+            let any = format!("{}:{}:any", parts[0], parts[1]);
+            if let Some(entries) = self.entries(&any) {
+                return Some(entries);
+            }
+            let shorthand = format!("{}:{}", parts[0], parts[1]);
+            if let Some(entries) = self.entries(&shorthand) {
+                return Some(entries);
+            }
+        } else if parts.len() == 2 {
+            let any = format!("{}:{}:any", parts[0], parts[1]);
+            if let Some(entries) = self.entries(&any) {
+                return Some(entries);
+            }
+        }
+        None
     }
 
     /// `agente` filters entries when given (an entry with an empty agent matches any).
     pub fn select(&self, key: &str, agente: Option<&str>, rules: &Rules<'_>) -> Selection {
-        let Some(entries) = self.entries(key) else {
+        let Some(entries) = self.resolved_entries(key) else {
             return Selection::NoRoute;
         };
         let usable: Vec<&Entry> = entries
@@ -134,14 +202,13 @@ impl Routing {
         {
             return Selection::Model(first);
         }
-        match usable
-            .first()
-            .and_then(|e| (rules.equal_or_stronger)(&e.modello))
-        {
-            Some(m) => Selection::Fallback(m),
-            None => Selection::Unavailable {
-                retry_after_s: rules.retry_after_s,
-            },
+        for entry in &usable {
+            if let Some(m) = (rules.equal_or_stronger)(&entry.modello) {
+                return Selection::Fallback(m);
+            }
+        }
+        Selection::Unavailable {
+            retry_after_s: rules.retry_after_s,
         }
     }
 }
@@ -196,8 +263,23 @@ mod tests {
     }
 
     #[test]
-    fn route_key_joins_the_three_parts() {
-        assert_eq!(route_key("codice", "medio", "breve"), "codice:medio:breve");
+    fn route_key_normalizes_to_canonical_english() {
+        assert_eq!(route_key("codice", "medio", "breve"), "code:medium:short");
+        assert_eq!(route_key("code", "hard", "long"), "code:hard:long");
+    }
+
+    #[test]
+    fn legacy_and_english_keys_merge_in_file_order() {
+        let r = parse(
+            r#"{"rotte": {
+                "codice:medio:breve": [{"modello": "a/first"}],
+                "code:medium:short": [{"modello": "b/second"}]
+            }}"#,
+        );
+        let entries = r.entries("code:medium:short").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].modello, "a/first");
+        assert_eq!(entries[1].modello, "b/second");
     }
 
     #[test]
@@ -269,5 +351,50 @@ mod tests {
             },
         );
         assert_eq!(sel, Selection::Unavailable { retry_after_s: 15 });
+    }
+
+    #[test]
+    fn file_order_is_the_preference_order_without_traffic_reordering() {
+        let r = parse(
+            r#"{"rotte": {"code:medium:short": [
+                {"modello": "z-ai/glm-5.3-flash"},
+                {"modello": "qwen/qwen4-35b-a3b"}
+            ]}}"#,
+        );
+        let all = ["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"];
+        assert_eq!(
+            pick(&r, "code:medium:short", None, &all, None),
+            Selection::Model("z-ai/glm-5.3-flash".into())
+        );
+    }
+
+    #[test]
+    fn shorthand_and_any_duration_route_keys_resolve() {
+        let r = parse(
+            r#"{"rotte": {
+                "reasoning:medium:any": [{"modello": "z-ai/glm-5.3-flash"}],
+                "vision:hard": [{"modello": "nvidia/nemotron-3.5-super-vl-120b-a12b"}]
+            }}"#,
+        );
+        assert_eq!(
+            pick(
+                &r,
+                "reasoning:medium:short",
+                None,
+                &["z-ai/glm-5.3-flash"],
+                None,
+            ),
+            Selection::Model("z-ai/glm-5.3-flash".into())
+        );
+        assert_eq!(
+            pick(
+                &r,
+                "vision:hard:long",
+                None,
+                &["nvidia/nemotron-3.5-super-vl-120b-a12b"],
+                None,
+            ),
+            Selection::Model("nvidia/nemotron-3.5-super-vl-120b-a12b".into())
+        );
     }
 }

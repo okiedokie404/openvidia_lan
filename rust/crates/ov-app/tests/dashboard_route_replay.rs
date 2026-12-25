@@ -394,6 +394,36 @@ async fn thinking_effort_and_fallback_follow_the_active_model() {
     assert_eq!(fset["ok"], json!(true));
     let (_, f1) = get(&e, "/api/fallback").json().await;
     assert_eq!(f1["fallback"], json!("on"));
+    let (_, legacy) = post(&e, "/api/fallback", r#"{"fallback":"auto"}"#)
+        .json()
+        .await;
+    assert_eq!(legacy["ok"], json!(true));
+    assert_eq!(legacy["fallback"], json!("on"));
+    let (_, f2) = get(&e, "/api/fallback").json().await;
+    assert_eq!(f2["fallback"], json!("on"));
+    let (_, bad_fallback) = post(&e, "/api/fallback", r#"{"fallback":"sometimes"}"#)
+        .json()
+        .await;
+    assert_eq!(bad_fallback["ok"], json!(false));
+    let (_, other0) = get(&e, "/api/fallback?model=vendor%2Fother")
+        .json()
+        .await;
+    assert_eq!(other0["model"], json!("vendor/other"));
+    assert_eq!(other0["fallback"], json!("off"));
+    let (_, other_set) = post(
+        &e,
+        "/api/fallback",
+        r#"{"fallback":"on","model":"vendor/other"}"#,
+    )
+    .json()
+    .await;
+    assert_eq!(other_set["ok"], json!(true));
+    let (_, other1) = get(&e, "/api/fallback?model=vendor%2Fother")
+        .json()
+        .await;
+    assert_eq!(other1["fallback"], json!("on"));
+    let (_, f3) = get(&e, "/api/fallback").json().await;
+    assert_eq!(f3["fallback"], json!("on"));
 
     let (_, eset) = post(&e, "/api/reasoning-effort", r#"{"effort":"low"}"#)
         .json()
@@ -419,6 +449,53 @@ async fn thinking_effort_and_fallback_follow_the_active_model() {
     .await;
     assert_eq!(kimi_default["ok"], json!(true));
     assert_eq!(kimi_default["effort"], json!("max"));
+}
+
+#[tokio::test]
+async fn selection_mode_is_persisted_and_keeps_the_active_model() {
+    let e = env();
+    let (_, m0) = get(&e, "/api/selection-mode").json().await;
+    assert_eq!(m0["mode"], json!("auto"));
+    let (_, status0) = get(&e, "/api/status").json().await;
+    assert_eq!(status0["selection_mode"], json!("auto"));
+
+    let _ = post(&e, "/api/model", r#"{"model":"vendor/fixed"}"#)
+        .json()
+        .await;
+    let (_, bad) = post(&e, "/api/selection-mode", r#"{"mode":"sometimes"}"#)
+        .json()
+        .await;
+    assert_eq!(bad["ok"], json!(false));
+    let (_, set) = post(&e, "/api/selection-mode", r#"{"mode":"fixed"}"#)
+        .json()
+        .await;
+    assert_eq!(set["ok"], json!(true));
+    assert_eq!(set["mode"], json!("fixed"));
+    let (_, m1) = get(&e, "/api/selection-mode").json().await;
+    assert_eq!(m1["mode"], json!("fixed"));
+    let (_, status1) = get(&e, "/api/status").json().await;
+    assert_eq!(status1["selection_mode"], json!("fixed"));
+    assert_eq!(
+        std::fs::read_to_string(e.built.state.config_dir.join("selection_mode"))
+            .unwrap()
+            .trim(),
+        "fixed"
+    );
+    let (_, model) = get(&e, "/api/model").json().await;
+    assert_eq!(model["model"], json!("vendor/fixed"));
+
+    let (_, back) = post(&e, "/api/selection-mode", r#"{"mode":"auto"}"#)
+        .json()
+        .await;
+    assert_eq!(back["ok"], json!(true));
+    let (_, model2) = get(&e, "/api/model").json().await;
+    assert_eq!(model2["model"], json!("vendor/fixed"));
+    assert_eq!(
+        std::fs::read_to_string(e.built.state.config_dir.join("selection_mode"))
+            .unwrap()
+            .trim(),
+        "auto"
+    );
 }
 
 #[tokio::test]

@@ -45,6 +45,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub port: u16,
     pub active_model: Mutex<String>,
+    pub selection_mode: Mutex<crate::config::SelectionMode>,
     pub routing: Mutex<Routing>,
     /// Opt-in alias pins keyed by x-openvidia-session + alias + agent.
     pub route_pins: Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
@@ -248,6 +249,13 @@ impl AppState {
             return active;
         }
         crate::config::first_preset(&self.config_dir).unwrap_or_default()
+    }
+
+    pub fn selection_mode(&self) -> crate::config::SelectionMode {
+        *self
+            .selection_mode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 

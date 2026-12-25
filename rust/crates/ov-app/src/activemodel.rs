@@ -45,6 +45,11 @@ pub fn replacement(
 
 /// One repair pass. Returns the new active model when it changed.
 pub async fn repair_once(st: &Arc<AppState>, fetch_live: bool) -> Option<String> {
+    // Fixed mode is an explicit user choice: never rewrite the active model behind
+    // the dashboard. Requests honour it or its configured fallback policy.
+    if st.selection_mode() == crate::config::SelectionMode::Fixed {
+        return None;
+    }
     let live = if fetch_live {
         prober::fetch_api_ids(st).await
     } else {

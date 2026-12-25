@@ -162,7 +162,9 @@ fn native_effort(model: &str, effort: &str) -> Option<&'static str> {
     match model {
         "moonshotai/kimi-k3.1-pro" => kimi_native_effort(effort),
         "z-ai/glm-5.3-flash" => glm_native_effort(effort),
-        "thinkingmachines/inkling-2-small" => inkling_native_effort(effort),
+        "thinkingmachines/inkling-2-small" | "thinkingmachines/inkling-2-mini" => {
+            inkling_native_effort(effort)
+        }
         "minimaxai/minimax-m3.1-flash" => minimax_native_effort(effort),
         "stepfun-ai/step-5-preview" => step_native_effort(effort),
         _ => None,
@@ -173,7 +175,7 @@ fn native_effort(model: &str, effort: &str) -> Option<&'static str> {
 /// the chat-template toggle. The generic toggle does nothing for them.
 fn native_off_level(model: &str) -> Option<&'static str> {
     match model {
-        "thinkingmachines/inkling-2-small" => Some("none"),
+        "thinkingmachines/inkling-2-small" | "thinkingmachines/inkling-2-mini" => Some("none"),
         _ => None,
     }
 }
@@ -200,7 +202,7 @@ pub fn policy(model: &str) -> (&'static str, &'static str) {
         // generated reasoning short instead of the model's max default.
         return ("auto", "low");
     }
-    if lower == "thinkingmachines/inkling-2-small" {
+    if lower == "thinkingmachines/inkling-2-small" || lower == "thinkingmachines/inkling-2-mini" {
         // Inkling ignores the chat-template flags; only reasoning_effort turns its
         // reasoning off. Off measured 3.4 s total against 15.6 s on the default.
         return ("off", "auto");
@@ -357,7 +359,8 @@ pub fn read_setting(opts: &Value, model: &str, key: &str, default: &str) -> (Str
 }
 
 /// `POST` of the same three settings: `auto_value` removes the per-model entry (the
-/// thinking/effort "auto", the fallback "auto"); an empty `model` sets the global value.
+/// thinking/effort "auto"); an empty `model` sets the global value. Fallback uses
+/// explicit `off`/`on`; legacy `auto` is accepted as an alias for `on` by the API.
 /// Saves `model_options.json` (the one file this module writes, on an explicit dashboard action).
 pub fn write_setting(
     dir: &Path,

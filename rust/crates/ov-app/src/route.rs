@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use axum::http::HeaderMap;
 
 use crate::forward::{AppState, Failure};
-use crate::routing::{Rules, Selection, route_key};
+use crate::routing::{Rules, Routing, Selection, route_key};
 use serde_json::{Value, json};
 
 pub const ROUTE_HEADER: &str = "x-openvidia-route";
@@ -21,6 +21,7 @@ const PIN_TTL: Duration = Duration::from_secs(2 * 3600);
 const MAX_PINS: usize = 1024;
 const TEXT_LIMIT: usize = 65_536;
 const LONG_REQUEST: usize = 12_000;
+const EASY_CODE_LIMIT: usize = 1_500;
 
 fn contains_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
@@ -62,11 +63,43 @@ fn request_text(body: &Value) -> String {
     text
 }
 
+fn has_image_content(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(has_image_content),
+        Value::Object(map) => {
+            if let Some(kind) = map.get("type").and_then(Value::as_str) {
+                let kind = kind.to_ascii_lowercase();
+                if matches!(
+                    kind.as_str(),
+                    "image_url" | "image" | "input_image" | "image_base64"
+                ) {
+                    return true;
+                }
+            }
+            if map.contains_key("image_url")
+                || map.contains_key("image")
+                || map.contains_key("input_image")
+            {
+                return true;
+            }
+            map.values().any(has_image_content)
+        }
+        _ => false,
+    }
+}
+
+fn request_has_image(body: &Value) -> bool {
+    ["messages", "input", "attachments"]
+        .iter()
+        .any(|field| body.get(*field).is_some_and(has_image_content))
+}
+
 /// Classify aliases without a model call or any network access. Unknown prose keeps
 /// the active model; only the declared task families produce a route key.
 pub fn automatic_key(body: &Value) -> Option<String> {
     let text = request_text(body).to_lowercase();
-    if text.trim().is_empty() {
+    let vision = request_has_image(body);
+    if text.trim().is_empty() && !vision {
         return None;
     }
     let message_count = body
@@ -93,10 +126,41 @@ pub fn automatic_key(body: &Value) -> Option<String> {
                 "complex",
                 "security audit",
                 "architecture",
+                "analyze",
+                "analyse",
+                "analysis",
+                "performance",
+                "optimize",
+                "optimise",
+                "security",
+                "audit",
+                "threat model",
+                "proof",
+                "架构",
+                "架構",
+                "安全",
+                "效能",
+                "性能",
+                "重构",
+                "重構",
+                "分析",
+                "证明",
+                "證明",
+                "优化",
+                "優化",
+                "深入",
+                "疑难",
+                "疑難",
+                "复杂",
+                "複雜",
+                "设计",
+                "設計",
+                "审计",
+                "審計",
+                "推理",
             ],
         );
-    let duration = if long { "lunga" } else { "breve" };
-    let difficulty = if difficult { "difficile" } else { "medio" };
+    let duration = if long { "long" } else { "short" };
 
     let extraction = contains_any(
         &text,
@@ -106,8 +170,19 @@ pub fn automatic_key(body: &Value) -> Option<String> {
             "extract",
             "campi strutturati",
             "named entities",
+            "named entity",
             "in formato json",
             "solo json",
+            "structured fields",
+            "parse json",
+            "提取",
+            "抽取",
+            "結構化",
+            "结构化",
+            "欄位",
+            "字段",
+            "只回傳 json",
+            "只返回 json",
         ],
     );
     let classification = contains_any(
@@ -116,10 +191,25 @@ pub fn automatic_key(body: &Value) -> Option<String> {
             "classifica",
             "classificare",
             "classify",
+            "classification",
             "categoria",
+            "category",
             "categorize",
             "etichetta",
             "sentiment",
+            "label",
+            "分類",
+            "分类",
+            "標籤",
+            "标签",
+            "情緒",
+            "情绪",
+            "意圖",
+            "意图",
+            "歸類",
+            "归类",
+            "判斷類型",
+            "判断类型",
         ],
     );
     let coding = body.get("tools").is_some()
@@ -142,41 +232,99 @@ pub fn automatic_key(body: &Value) -> Option<String> {
                 "compilatore",
                 "compiler",
                 "sql",
+                "implement",
+                "implementation",
+                "patch",
+                "bug",
+                "unit test",
+                "compile",
+                "程式碼",
+                "代码",
+                "代碼",
+                "函式",
+                "函数",
+                "除錯",
+                "除错",
+                "報錯",
+                "报错",
+                "重構",
+                "重构",
+                "單元測試",
+                "单元测试",
+                "編輯",
+                "编辑",
+                "資料庫",
+                "数据库",
+                "演算法",
+                "算法",
+                "前端",
+                "後端",
+                "后端",
             ],
         );
     let quick = contains_any(
         &text,
         &[
             "rispondi solo",
+            "risposta solo",
             "solo una parola",
             "una parola",
             "sì o no",
             "si o no",
             "yes or no",
             "risposta breve",
+            "reply only",
+            "reply with only",
+            "short answer",
+            "one sentence",
             "traduci",
             "translate",
+            "翻譯",
+            "翻译",
+            "簡答",
+            "简答",
+            "簡短",
+            "简短",
+            "只回覆",
+            "只回复",
+            "只回答",
+            "一句話",
+            "一句话",
+            "是或否",
         ],
     );
-    let kind = if extraction {
-        "estrazione"
+    let has_tools = body.get("tools").is_some();
+    let kind = if vision {
+        "vision"
+    } else if has_tools {
+        // An agent call carries tools: it belongs on the everyday coding route even
+        // when its prompt also contains words like "extract" or "classify".
+        "code"
+    } else if extraction {
+        "extraction"
     } else if classification {
-        "classificazione"
+        "classification"
     } else if coding {
-        "codice"
+        "code"
     } else if difficult {
-        "ragionamento"
+        "reasoning"
     } else if quick {
-        "veloce"
+        "quick"
     } else {
         return None;
     };
     let difficulty = if difficult {
-        "difficile"
-    } else if kind == "codice" {
-        difficulty
+        "hard"
+    } else if kind == "code" {
+        // A short, plain code question is lightweight; an agent call with tools
+        // (or a longer code task) is the everyday workhorse route.
+        if !has_tools && text.len() < EASY_CODE_LIMIT {
+            "easy"
+        } else {
+            "medium"
+        }
     } else {
-        "facile"
+        "easy"
     };
     Some(route_key(kind, difficulty, duration))
 }
@@ -261,6 +409,16 @@ pub fn choose(
         .and_then(|body| body.get("model"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // Fixed mode: the dashboard's active model serves every alias. No route
+    // classification, route file or session pin may override it. An explicit
+    // `provider/model` and the manual `x-openvidia-route` header stay untouched.
+    if explicit.is_none()
+        && automatic_alias(requested)
+        && st.selection_mode() == crate::config::SelectionMode::Fixed
+    {
+        let model = st.default_model();
+        return Ok((!model.is_empty()).then_some(model));
+    }
     let agent = headers.get(AGENT_HEADER).and_then(|v| v.to_str().ok());
     let pin_key = if explicit.is_none() && automatic_alias(requested) {
         session_id(headers).map(|session| session_key(session, requested, agent))
@@ -287,12 +445,34 @@ pub fn choose(
         }
         return Ok(None);
     };
-    let routing = st.routing.lock().unwrap_or_else(PoisonError::into_inner);
+    // Read the route file on each routing decision so edits apply without a
+    // restart. A transient read failure keeps the last parsed copy.
+    let path = st.config_dir.join(crate::app::ROUTING_FILE);
+    let routing = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let parsed = crate::routing::parse(&text);
+            *st.routing.lock().unwrap_or_else(PoisonError::into_inner) = parsed.clone();
+            parsed
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let empty = Routing::default();
+            *st.routing.lock().unwrap_or_else(PoisonError::into_inner) = empty.clone();
+            empty
+        }
+        Err(_) => st.routing.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+    };
+    let pool = st.pool.clone();
+    let config_dir = st.config_dir.clone();
+    let equal_or_stronger = |requested: &str| {
+        crate::swap::pick_fallback(&config_dir, &|m| pool.is_model_circuit_open(m), requested)
+    };
     let rules = Rules {
         // Proof of capability is not stored yet: a model counts as usable while its circuit is closed.
         has_proof: &|m| !st.pool.is_model_circuit_open(m),
-        order: &|models| st.traffic.order(models),
-        equal_or_stronger: &|_| None,
+        // The route file order is the preference order (for example GLM stays the
+        // primary app-development model even when another model has a lower TTFT).
+        order: &|models| models,
+        equal_or_stronger: &equal_or_stronger,
         retry_after_s: 15,
     };
     let selected = match routing.select(&key, agent, &rules) {
@@ -322,28 +502,64 @@ mod tests {
         let classification = json!({"messages": [{"role": "user", "content": "Classifica il sentiment e rispondi solo con l'etichetta."}]});
         assert_eq!(
             automatic_key(&classification).as_deref(),
-            Some("classificazione:facile:breve")
+            Some("classification:easy:short")
         );
         let extraction = json!({"input": "Estrai i campi in formato JSON."});
         assert_eq!(
             automatic_key(&extraction).as_deref(),
-            Some("estrazione:facile:breve")
+            Some("extraction:easy:short")
         );
         let code = json!({"input": "Scrivi una funzione Python."});
-        assert_eq!(automatic_key(&code).as_deref(), Some("codice:medio:breve"));
+        assert_eq!(automatic_key(&code).as_deref(), Some("code:easy:short"));
+        let tool_code = json!({
+            "messages": [{"content": "Fix this bug"}],
+            "tools": [{"type": "function", "function": {"name": "read_file"}}]
+        });
+        assert_eq!(
+            automatic_key(&tool_code).as_deref(),
+            Some("code:medium:short")
+        );
+        let tool_extract = json!({
+            "messages": [{"content": "Extract the fields into JSON"}],
+            "tools": [{"type": "function", "function": {"name": "read_file"}}]
+        });
+        assert_eq!(
+            automatic_key(&tool_extract).as_deref(),
+            Some("code:medium:short")
+        );
         let hard = json!({"messages": [{"content": "Analizza e dimostra la sicurezza di questa architettura."}]});
         assert_eq!(
             automatic_key(&hard).as_deref(),
-            Some("ragionamento:difficile:breve")
+            Some("reasoning:hard:short")
         );
         let quick = json!({"messages": [{"content": "Traduci questa frase."}]});
-        assert_eq!(
-            automatic_key(&quick).as_deref(),
-            Some("veloce:facile:breve")
-        );
+        assert_eq!(automatic_key(&quick).as_deref(), Some("quick:easy:short"));
+        let chinese = json!({"messages": [{"content": "請幫我重構這段程式碼並修正單元測試"}]});
+        assert_eq!(automatic_key(&chinese).as_deref(), Some("code:hard:short"));
+        let vision = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What is wrong with this screenshot?"},
+            {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}
+        ]}]});
+        assert_eq!(automatic_key(&vision).as_deref(), Some("vision:easy:short"));
         assert_eq!(
             automatic_key(&json!({"messages": [{"content": "Ciao"}]})),
             None
+        );
+    }
+
+    #[test]
+    fn old_italian_route_keys_still_resolve_to_the_canonical_english_ones() {
+        assert_eq!(
+            crate::routing::canonical_key("codice:medio:breve"),
+            "code:medium:short"
+        );
+        assert_eq!(
+            crate::routing::canonical_key("ragionamento:difficile:lunga"),
+            "reasoning:hard:long"
+        );
+        assert_eq!(
+            crate::routing::canonical_key("classificazione:facile:breve"),
+            "classification:easy:short"
         );
     }
 

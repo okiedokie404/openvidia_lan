@@ -1,15 +1,29 @@
 # Smart routing and traffic measurements
 
-OpenVidia chooses a model in three steps, in this order:
+OpenVidia has two selection modes, chosen from the dashboard and stored in
+`~/.config/openvidia/selection_mode`:
+
+- **Auto** (default): aliases are classified and routed through
+  `instradamento.json`.
+- **Fixed**: every client alias uses the single dashboard active model
+  (`active_model`). The dashboard's "On failure" choice reuses the per-model
+  `fallback` setting: `off` is strict (503 when unavailable), `on` swaps to an
+  equal or stronger model from favorites or fresh passing checks.
+
+Within Auto mode, OpenVidia chooses a model in three steps, in this order:
 
 1. An explicit `provider/model` in the request is never changed.
-2. `x-openvidia-route: <tipo>:<facile|medio|difficile>:<breve|lunga>` selects a route.
+2. `x-openvidia-route: <kind>:<level>:<duration>` selects a route. The canonical
+   keys are English (`code:medium:short`); the historical Italian names
+   (`codice:medio:breve`) remain accepted as aliases.
 3. Client aliases (`openvidia`, `claude-*`, `gpt-*`, empty model) are classified
-   locally from their text and use the matching route.
+   locally from their text or attached images and use the matching route.
 
 Step 3 runs on `/v1/chat/completions`, `/v1/messages`, `/v1/responses` and the
 Cloud Code adapter. It makes no model call and no network request: the same
-payload always gets the same key.
+payload always gets the same key. Fixed mode ignores routes and session pins for
+aliases, but explicit `provider/model` requests and the manual
+`x-openvidia-route` header keep their meaning.
 
 ### Session pinning
 
@@ -25,56 +39,98 @@ sends no session header keeps the original per-request behaviour.
 
 ## Route file
 
-`~/.config/openvidia/instradamento.json` is read once at startup. OpenVidia never
-writes it.
+`~/.config/openvidia/instradamento.json` is re-read on every routing decision,
+so edits apply without restarting the service. OpenVidia never writes it. A
+missing file means no routes; other read failures keep the last parsed copy.
+Route keys use the canonical English names; legacy Italian keys are normalized
+at parse time and merged in file order with their English equivalents.
 
 ```json
 {"rotte": {
-  "classificazione:facile:breve": [
+  "classification:easy:short": [
+    {"agente": "", "modello": "nvidia/nemotron-3.5-lightning-30b-a3b"},
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"}
+  ],
+  "extraction:easy:short": [
+    {"agente": "", "modello": "nvidia/nemotron-3.5-lightning-30b-a3b"},
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"}
+  ],
+  "quick:easy:short": [
+    {"agente": "", "modello": "nvidia/nemotron-3.5-lightning-30b-a3b"},
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"}
+  ],
+  "code:easy:short": [
+    {"agente": "", "modello": "poolside/laguna-xs-2.1"},
+    {"agente": "", "modello": "thinkingmachines/inkling-2-mini"},
+    {"agente": "", "modello": "thinkingmachines/inkling-2-small"},
+    {"agente": "", "modello": "z-ai/glm-5.3-flash"},
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"}
+  ],
+  "code:medium:short": [
+    {"agente": "", "modello": "z-ai/glm-5.3-flash"},
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"},
+    {"agente": "", "modello": "nvidia/nemotron-3.5-super-vl-120b-a12b"}
+  ],
+  "code:hard:short": [
+    {"agente": "", "modello": "z-ai/glm-5.3-flash"},
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"},
+    {"agente": "", "modello": "nvidia/nemotron-3.5-super-vl-120b-a12b"}
+  ],
+  "code:hard:long": [
+    {"agente": "", "modello": "z-ai/glm-5.3-flash"},
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"},
+    {"agente": "", "modello": "nvidia/nemotron-3.5-super-vl-120b-a12b"}
+  ],
+  "reasoning:medium:any": [
+    {"agente": "", "modello": "z-ai/glm-5.3-flash"},
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"}
+  ],
+  "reasoning:hard:short": [
     {"agente": "", "modello": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
-    {"agente": "", "modello": "nvidia/nemotron-3.5-lightning-30b-a3b"}
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"}
   ],
-  "codice:medio:breve": [
-    {"agente": "", "modello": "thinkingmachines/inkling-2-small"}
+  "reasoning:hard:long": [
+    {"agente": "", "modello": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+    {"agente": "", "modello": "qwen/qwen4-35b-a3b"}
   ],
-  "ragionamento:difficile:breve": [
-    {"agente": "", "modello": "stepfun-ai/step-5-preview"},
-    {"agente": "", "modello": "moonshotai/kimi-k3.1-pro"}
+  "vision:easy:short": [
+    {"agente": "", "modello": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"},
+    {"agente": "", "modello": "nvidia/nemotron-3.5-super-vl-120b-a12b"}
+  ],
+  "vision:hard": [
+    {"agente": "", "modello": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+    {"agente": "", "modello": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"}
   ]
 }}
 ```
 
 An entry with an empty `agente` matches every agent; `x-openvidia-agent` filters
-the entries when it is present. The list order is the preference order.
+the entries when it is present. The list order is the preference order; traffic
+never reorders it. A route key may use `any` as its duration
+(`reasoning:medium:any`), and a two-part key (`vision:hard`) matches every
+duration. When every listed model's circuit is open, selection tries each entry's
+equal-or-stronger fallback (from favorites or fresh passing checks) and otherwise
+returns 503 with `Retry-After`; it never silently picks a weaker model.
 
-The classifier recognizes these families from keywords in `messages`, `input`,
-`instructions` and `system`:
+The classifier recognizes these canonical families from keywords in `messages`,
+`input`, `instructions` and `system`, including Chinese development terms:
 
 | Family | Typical signal |
 |---|---|
-| `classificazione` | classifica, sentiment, etichetta, categoria |
-| `estrazione` | estrai, extract, solo JSON, campi strutturati |
-| `codice` | code, funzione, Python, Rust, SQL, stack trace, `tools` present |
-| `ragionamento` | analizza, dimostra, architettura, sicurezza, optimize |
-| `veloce` | rispondi solo, sì o no, traduci, risposta breve |
+| `classification` | classifica, sentiment, label, category, 分類 |
+| `extraction` | estrai, extract, solo JSON, structured fields, 提取 |
+| `code` | code, funzione, Python, Rust, SQL, stack trace, 程式碼, `tools` present |
+| `reasoning` | analizza, architettura, sicurezza, analyze, performance, 架構, 安全 |
+| `quick` | rispondi solo, sì o no, traduci, short answer, 翻譯 |
+| `vision` | `image_url`, `image`, `input_image`, or attachments with images |
 
-A request is `difficile` when it mentions analysis/architecture/security or when
-it is long (12,000+ characters or more than 12 messages). `max_tokens` is a
-client cap, not a difficulty signal. Requests that match no family keep the
-active model.
-
-## Ordering measured candidates
-
-Within a route, only models that pass the current proof check are candidates;
-traffic can reorder them but can never add a model that the route did not list.
-Once a model has at least 5 samples in the last 20 completed requests:
-
-1. higher reliability wins (`complete` / attempts);
-2. then lower median TTFT wins.
-
-Models without enough samples stay after measured ones and keep the file order.
-The file therefore carries the quality decision; runtime measurements only
-break ties between models the route already considers equivalent.
+A request is `hard` when it mentions analysis/architecture/security or when it
+is long (12,000+ characters or more than 12 messages). `max_tokens` is a client
+cap, not a difficulty signal. A request carrying `tools` is classified as
+`code` (images still take the `vision` route) so agents use the everyday coding
+route. A code request without `tools` shorter than 1,500 characters is
+`code:easy:short`; agent requests with `tools` and longer code tasks are
+`code:medium:short`. Requests that match no family keep the active model.
 
 ## Traffic store
 
@@ -164,5 +220,6 @@ it into the file. The probe behind the policy is in
 - Classification is a deterministic keyword heuristic, not a benchmark.
 - Until model proofs are wired into route selection, `has_proof` means "circuit
   closed". List only valid NVIDIA model ids in the route file.
-- Traffic ordering reflects transport health and speed, not answer quality.
-- The route file is loaded at startup: restart the service after editing it.
+- Traffic measurements are used for dashboards and health, not route ordering;
+  check measured speed and reliability in the dashboard before curating a route.
+- A route file with invalid JSON is treated as having no routes until corrected.

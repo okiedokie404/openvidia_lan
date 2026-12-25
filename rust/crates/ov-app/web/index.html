@@ -59,6 +59,31 @@
           <div class="status-info">
             <span class="status-label" id="statusText">Running</span>
             <span class="status-meta">Port <strong id="portDisplay">1919</strong></span>
+            <!-- Model selection: Auto follows instradamento.json route order and
+                 equal-or-stronger fallback; Fixed pins one model for every alias. -->
+            <span class="status-meta selection-row">
+              <span data-i18n="selection_label">Model selection</span>
+              <span class="segmented" role="group" aria-label="Model selection mode">
+                <button class="btn btn-xs mode-btn" data-mode="auto" type="button" data-i18n="mode_auto" data-i18n-title="mode_auto_tip" title="Classify each alias request and follow the route file order">Auto</button>
+                <button class="btn btn-xs mode-btn" data-mode="fixed" type="button" data-i18n="mode_fixed" data-i18n-title="mode_fixed_tip" title="Use one fixed model for every client alias">Fixed model</button>
+              </span>
+              <span class="selection-status" id="selectionStatus"></span>
+            </span>
+            <div class="fixed-panel hidden" id="fixedPanel">
+              <label class="fixed-field">
+                <span data-i18n="fixed_model_label">Fixed model</span>
+                <select id="fixedModelSelect"></select>
+              </label>
+              <span class="status-meta fallback-row">
+                <span data-i18n="fixed_failure_label">On failure</span>
+                <button class="btn btn-xs fallback-btn" data-fallback="off" data-fixed="1" type="button" data-i18n="fixed_failure_off" data-i18n-title="fixed_failure_off_tip" title="Strict fixed: return 503 when the fixed model is unavailable">Strict fixed (503)</button>
+                <button class="btn btn-xs fallback-btn" data-fallback="on" data-fixed="1" type="button" data-i18n="fixed_failure_on" data-i18n-title="fixed_failure_on_tip" title="Swap to an equal or stronger model from presets or fresh passing checks">Equal or stronger</button>
+              </span>
+              <span class="fixed-panel-acts">
+                <button class="btn btn-xs btn-primary" id="applyFixedBtn" type="button" data-i18n="fixed_apply">Apply</button>
+                <button class="btn btn-xs" id="cancelFixedBtn" type="button" data-i18n="fixed_cancel">Cancel</button>
+              </span>
+            </div>
             <!-- Reasoning toggle: a hybrid model emits nothing until it stops
                  thinking, which is the difference between a 2s and a 160s
                  first token. Applies to the active model. -->
@@ -80,10 +105,9 @@
               <button class="btn btn-xs effort-btn" data-effort="max" title="Maximum">max</button>
             </span>
             <span class="status-meta fallback-row">
-              Fallback
-              <button class="btn btn-xs fallback-btn" data-fallback="off" title="Never failover: return 503 if model is down">off</button>
-              <button class="btn btn-xs fallback-btn" data-fallback="on" title="Always failover to next healthy preset">on</button>
-              <button class="btn btn-xs fallback-btn" data-fallback="auto" title="Failover only when circuit is open">auto</button>
+              <span data-i18n="fallback_label">Fallback</span>
+              <button class="btn btn-xs fallback-btn" data-fallback="off" type="button" data-i18n="fallback_off" data-i18n-title="fallback_off_tip" title="Never failover: return 503 if the model is down">off (strict)</button>
+              <button class="btn btn-xs fallback-btn" data-fallback="on" type="button" data-i18n="fallback_on" data-i18n-title="fallback_on_tip" title="Swap to an equal or stronger model from presets or fresh passing checks">on (equal or stronger)</button>
             </span>
           </div>
           <div class="status-acts">

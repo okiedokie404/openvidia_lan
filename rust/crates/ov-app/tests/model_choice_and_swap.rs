@@ -37,11 +37,25 @@ async fn env_with_routing(routing: Value) -> Env {
     env_full(ALIVE, None, json!([]), Some(routing)).await
 }
 
+async fn env_fixed(active: &str, routing: Option<Value>) -> Env {
+    env_full_with(active, None, json!([]), routing, Some("fixed")).await
+}
+
 async fn env_full(
     active: &str,
     options: Option<Value>,
     presets: Value,
     routing: Option<Value>,
+) -> Env {
+    env_full_with(active, options, presets, routing, None).await
+}
+
+async fn env_full_with(
+    active: &str,
+    options: Option<Value>,
+    presets: Value,
+    routing: Option<Value>,
+    selection_mode: Option<&str>,
 ) -> Env {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -59,6 +73,9 @@ async fn env_full(
     }
     if let Some(r) = routing {
         std::fs::write(dir.path().join("instradamento.json"), r.to_string()).unwrap();
+    }
+    if let Some(mode) = selection_mode {
+        std::fs::write(dir.path().join("selection_mode"), mode).unwrap();
     }
     let data_path = data.path().to_path_buf();
     let built = build_with(dir.path(), 1919, false, data_path.clone()).unwrap();
@@ -218,10 +235,17 @@ async fn client_aliases_still_use_the_active_model() {
 
 fn automatic_routes() -> Value {
     json!({"rotte": {
-        "classificazione:facile:breve": [{"agente": "", "modello": LIGHTNING}],
-        "codice:medio:breve": [{"agente": "", "modello": ALIVE}],
-        "ragionamento:difficile:breve": [{"agente": "", "modello": KIMI}]
+        "classification:easy:short": [{"agente": "", "modello": LIGHTNING}],
+        "code:easy:short": [{"agente": "", "modello": ALIVE}],
+        "code:medium:short": [{"agente": "", "modello": ALIVE}],
+        "reasoning:hard:short": [{"agente": "", "modello": KIMI}]
     }})
+}
+
+fn last_served(e: &Env) -> String {
+    let text = std::fs::read_to_string(e.data_path.join("traffic.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    last["served_model"].as_str().unwrap().to_string()
 }
 
 #[tokio::test]
@@ -272,6 +296,201 @@ async fn explicit_models_bypass_only_automatic_classification() {
     )
     .await;
     assert_eq!(status, 200, "{out}");
+}
+
+#[tokio::test]
+async fn legacy_italian_route_keys_still_route_to_the_canonical_english_keys() {
+    let e = env_with_routing(json!({"rotte": {
+        "codice:medio:breve": [{"agente": "", "modello": KIMI}]
+    }}))
+    .await;
+    mount_model(&e.server, KIMI, chat_ok(KIMI)).await;
+    let (status, _, out) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({
+            "model": "openvidia",
+            "messages": [{"role": "user", "content": "Fix this bug"}],
+            "tools": [{"type": "function", "function": {"name": "read_file"}}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(last_served(&e), KIMI);
+}
+
+#[tokio::test]
+async fn fixed_mode_uses_the_active_model_for_every_alias() {
+    let e = env_fixed(ALIVE, Some(automatic_routes())).await;
+    mount_model(&e.server, ALIVE, chat_ok(ALIVE)).await;
+    let text = "Classifica questo testo come positivo, negativo o neutro. Rispondi solo con l'etichetta.";
+    let cases = [
+        (
+            "/v1/chat/completions",
+            json!({"model": "openvidia", "messages": [{"role": "user", "content": text}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": "claude-sonnet-4-5", "max_tokens": 16,
+                   "messages": [{"role": "user", "content": text}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "gpt-5", "input": text}),
+        ),
+    ];
+    for (uri, body) in cases {
+        let (status, _, out) = post(&e.built.router, uri, body).await;
+        assert_eq!(status, 200, "{uri}: {out}");
+        assert_eq!(last_served(&e), ALIVE, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn fixed_mode_failure_strategy_off_returns_503_and_on_swaps() {
+    let opts_off = json!({"fallback": "off", "model_classes": {DEAD: "strong", ALIVE: "strong"}});
+    let e = env_full_with(DEAD, Some(opts_off), json!([ALIVE]), None, Some("fixed")).await;
+    mount_model(&e.server, ALIVE, chat_ok(ALIVE)).await;
+    for _ in 0..3 {
+        e.built.state.pool.record_model_result(
+            DEAD,
+            ModelResult {
+                status: 410,
+                ..ModelResult::default()
+            },
+        );
+    }
+    assert!(e.built.state.pool.is_model_circuit_open(DEAD));
+    let body = json!({"model": "openvidia", "messages": [{"role": "user", "content": "hi"}]});
+    let (status, _, out) = post(&e.built.router, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(status, 503, "{out}");
+    assert!(out["error"].as_str().unwrap().contains("fallback disabled"));
+
+    let opts_on = json!({"fallback": "on", "model_classes": {DEAD: "strong", ALIVE: "strong"}});
+    std::fs::write(
+        e.built.state.config_dir.join("model_options.json"),
+        opts_on.to_string(),
+    )
+    .unwrap();
+    let (status, headers, out) = post(&e.built.router, "/v1/chat/completions", body).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        headers
+            .get("x-openvidia-served-model")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        ALIVE
+    );
+}
+
+#[tokio::test]
+async fn route_order_falls_back_to_an_equal_or_stronger_model() {
+    const GLM: &str = "z-ai/glm-5.3-flash";
+    const QWEN: &str = "qwen/qwen4-35b-a3b";
+    let routes = json!({"rotte": {
+        "code:medium:short": [{"agente": "", "modello": GLM}]
+    }});
+    let e = env_full_with(ALIVE, None, json!([QWEN]), Some(routes), None).await;
+    mount_model(&e.server, QWEN, chat_ok(QWEN)).await;
+    for _ in 0..3 {
+        e.built.state.pool.record_model_result(
+            GLM,
+            ModelResult {
+                status: 410,
+                ..ModelResult::default()
+            },
+        );
+    }
+    assert!(e.built.state.pool.is_model_circuit_open(GLM));
+    let (status, headers, out) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({
+            "model": "openvidia",
+            "messages": [{"role": "user", "content": "Fix this bug"}],
+            "tools": [{"type": "function", "function": {"name": "read_file"}}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        headers
+            .get("x-openvidia-served-model")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        QWEN
+    );
+}
+
+#[tokio::test]
+async fn fixed_mode_explicit_model_and_manual_route_header_still_work() {
+    let e = env_fixed(
+        ALIVE,
+        Some(json!({"rotte": {
+            "code:hard:short": [{"agente": "", "modello": LIGHTNING}]
+        }})),
+    )
+    .await;
+    mount_model(&e.server, KIMI, chat_ok(KIMI)).await;
+    mount_model(&e.server, LIGHTNING, chat_ok(LIGHTNING)).await;
+    let (status, _, out) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({"model": KIMI, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(last_served(&e), KIMI);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("host", "localhost:1919")
+        .header("content-type", "application/json")
+        .header("x-openvidia-route", "codice:difficile:breve")
+        .body(Body::from(
+            json!({"model": "openvidia", "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+        ))
+        .unwrap();
+    let resp = e.built.router.clone().oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let out: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(last_served(&e), LIGHTNING);
+}
+
+#[tokio::test]
+async fn instradamento_changes_apply_without_a_restart() {
+    let e = env_with_routing(json!({"rotte": {
+        "code:medium:short": [{"agente": "", "modello": ALIVE}]
+    }}))
+    .await;
+    mount_model(&e.server, ALIVE, chat_ok(ALIVE)).await;
+    mount_model(&e.server, KIMI, chat_ok(KIMI)).await;
+    let body = json!({
+        "model": "openvidia",
+        "messages": [{"role": "user", "content": "Fix this bug"}],
+        "tools": [{"type": "function", "function": {"name": "read_file"}}]
+    });
+    let (status, _, out) = post(&e.built.router, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(last_served(&e), ALIVE);
+
+    std::fs::write(
+        e.built.state.config_dir.join("instradamento.json"),
+        json!({"rotte": {
+            "code:medium:short": [{"agente": "", "modello": KIMI}]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let (status, _, out) = post(&e.built.router, "/v1/chat/completions", body).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(last_served(&e), KIMI);
 }
 
 // Defect 2. An open circuit with `fallback: auto` swaps to a model of an equal class

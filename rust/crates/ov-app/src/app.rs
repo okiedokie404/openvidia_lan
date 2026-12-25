@@ -120,6 +120,7 @@ fn build_with_catalog_and_lan(
         data_dir,
         port,
         active_model: Mutex::new(config::load_active_model(dir)),
+        selection_mode: Mutex::new(config::load_selection_mode(dir)),
         routing: Mutex::new(routing),
         route_pins: Mutex::new(std::collections::HashMap::new()),
         traffic,

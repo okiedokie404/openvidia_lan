@@ -13,6 +13,40 @@ pub use ov_config_core::keys::load_keys;
 pub use ov_config_core::paths::{config_dir, data_dir};
 pub use ov_config_core::token::{control_token, control_token_path};
 
+/// File storing whether aliases follow automatic routing (`auto`, default) or the
+/// single active model (`fixed`).
+pub const SELECTION_MODE_FILE: &str = "selection_mode";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectionMode {
+    #[default]
+    Auto,
+    Fixed,
+}
+
+impl SelectionMode {
+    pub fn parse(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("fixed") {
+            Self::Fixed
+        } else {
+            Self::Auto
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fixed => "fixed",
+        }
+    }
+}
+
+pub fn load_selection_mode(dir: &Path) -> SelectionMode {
+    fs::read_to_string(dir.join(SELECTION_MODE_FILE))
+        .map(|text| SelectionMode::parse(&text))
+        .unwrap_or_default()
+}
+
 /// Create the directory with mode 0700 on Unix; best effort, like the Python.
 pub fn ensure_private_dir(dir: &Path) {
     let _ = ov_config_core::paths::ensure_private_dir(dir);

@@ -701,3 +701,75 @@ test('payload preview panel sends the pasted JSON and renders effective fields',
   await button._listeners.click[0]()
   assert.equal(JSON.parse(input.value).model, 'nvidia/nemotron-3.5-super-vl-120b-a12b')
 })
+
+test('dashboard ships auto/fixed selection and only off/on fallback controls', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8')
+  assert.match(html, /data-mode="auto"/)
+  assert.match(html, /data-mode="fixed"/)
+  assert.match(html, /id="fixedModelSelect"/)
+  assert.match(html, /id="applyFixedBtn"/)
+  assert.doesNotMatch(html, /data-fallback="auto"/)
+})
+
+test('selection mode is loaded and switching to auto is persisted', async () => {
+  const calls = []
+  const d = dashboard(async (url, options) => {
+    calls.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : null })
+    if (url === '/api/selection-mode') {
+      return reply(options.method === 'GET' ? { mode: 'fixed' } : { ok: true, mode: JSON.parse(options.body).mode })
+    }
+    return reply({})
+  })
+  d.run("activeModel = 'vendor/current'")
+  await d.run('loadSelectionMode()')
+  assert.equal(d.run('selectionMode'), 'fixed')
+  assert.equal(d.run('fixedPanelOpen'), true)
+  assert.match(d.nodes.get('selectionStatus').textContent, /Fixed: vendor\/current/)
+  await d.run("selectMode('auto')")
+  assert.deepEqual(calls.at(-1), { url: '/api/selection-mode', method: 'POST', body: { mode: 'auto' } })
+  assert.equal(d.run('selectionMode'), 'auto')
+  assert.equal(d.run('fixedPanelOpen'), false)
+  assert.match(d.nodes.get('selectionStatus').textContent, /Auto routing/)
+})
+
+test('fixed model panel applies the model, failure strategy and mode together', async () => {
+  const calls = []
+  const d = dashboard(async (url, options) => {
+    const body = options.body ? JSON.parse(options.body) : null
+    calls.push({ url, body })
+    if (url === '/api/model') return reply({ ok: true, model: body.model })
+    if (url === '/api/fallback') return reply({ ok: true, model: body.model, fallback: body.fallback })
+    if (url === '/api/selection-mode') return reply({ ok: true, mode: body.mode })
+    return reply({})
+  })
+  d.run("activeModel = 'vendor/old'; allModels = [{id:'vendor/old'},{id:'vendor/new'}]")
+  d.run("fixedPanelOpen = true; fallbackMode = 'on'; openFixedPanel()")
+  const sel = d.nodes.get('fixedModelSelect')
+  assert.equal(sel.value, 'vendor/old')
+  sel.value = 'vendor/new'
+  await d.run('applyFixedSelection()')
+  assert.deepEqual(calls.slice(0, 3).map(c => c.url), ['/api/model', '/api/fallback', '/api/selection-mode'])
+  assert.equal(calls[0].body.model, 'vendor/new')
+  assert.equal(calls[1].body.fallback, 'on')
+  assert.equal(calls[1].body.model, 'vendor/new')
+  assert.equal(calls[2].body.mode, 'fixed')
+  assert.equal(d.run('activeModel'), 'vendor/new')
+  assert.equal(d.run('selectionMode'), 'fixed')
+  assert.equal(d.run('fixedPanelOpen'), false)
+  assert.match(d.nodes.get('selectionStatus').textContent, /Fixed: vendor\/new/)
+})
+
+test('fixed model selector loads the chosen model failure strategy', async () => {
+  const calls = []
+  const d = dashboard(async url => {
+    calls.push(url)
+    if (url.startsWith('/api/fallback?model=')) return reply({ model: 'vendor/new', fallback: 'on' })
+    return reply({})
+  })
+  d.run("fallbackMode = 'off'")
+  const sel = d.nodes.get('fixedModelSelect')
+  sel.value = 'vendor/new'
+  await sel._listeners.change[0]()
+  assert.equal(calls[0], '/api/fallback?model=vendor%2Fnew')
+  assert.equal(d.run('fallbackMode'), 'on')
+})

@@ -98,6 +98,7 @@ async fn status(State(st): State<Arc<AppState>>) -> Response {
     json_response(
         200,
         json!({"running": st.running.load(Ordering::Relaxed), "port": st.port, "keys": total,
+            "selection_mode": st.selection_mode().as_str(),
             "cooldowns": total - live.min(total), "upstream": upstream_payload(&st),
             "keys_file_differs": crate::keycheck::state_differs(&st),
             "capacity": st.capacity_json(),
@@ -425,21 +426,97 @@ async fn effort_set(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
     )
 }
 
-async fn fallback_get(State(st): State<Arc<AppState>>) -> Response {
-    setting_get(&st, "fallback", "fallback", "off")
+async fn fallback_get(State(st): State<Arc<AppState>>, uri: axum::http::Uri) -> Response {
+    let model = crate::guard::query_param(uri.query(), "model")
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| active(&st));
+    let opts = crate::model_options::load(&st.config_dir);
+    // Match the swap rule exactly: `on` and the legacy `auto` both allow an
+    // equal-or-stronger swap; `off` (and the default) is strict fixed.
+    let value = if crate::swap::fallback_allowed(&opts, &model, None) {
+        "on"
+    } else {
+        "off"
+    };
+    let inherited = opts
+        .get("per_model")
+        .and_then(|m| m.get(&model))
+        .and_then(|p| p.get("fallback"))
+        .is_none();
+    json_response(
+        200,
+        json!({"model": model, "fallback": value, "inherited": inherited}),
+    )
 }
 
 async fn fallback_set(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
-    setting_set(
-        &st,
-        &body,
-        "fallback",
-        "fallback",
-        "off",
-        &["off", "on", "auto"],
-        "auto",
-        "fallback must be off, on or auto",
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let raw = v.get("fallback").and_then(Value::as_str).unwrap_or("off");
+    let value = match raw {
+        "off" => "off",
+        // `auto` is the historical alias for `on`; both mean the same swap rule.
+        "on" | "auto" => "on",
+        _ => {
+            return json_response(
+                200,
+                json!({"ok": false, "error": "fallback must be off or on"}),
+            );
+        }
+    };
+    let model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .map_or_else(|| active(&st), str::to_string);
+    if crate::model_options::write_setting(&st.config_dir, &model, "fallback", value, "").is_err() {
+        return json_response(
+            200,
+            json!({"ok": false, "error": "could not save model_options.json"}),
+        );
+    }
+    let scope = if model.is_empty() {
+        "all models"
+    } else {
+        &model
+    };
+    st.log(&format!("◆ fallback={value} for {scope}"));
+    json_response(200, json!({"ok": true, "model": model, "fallback": value}))
+}
+
+async fn selection_mode_get(State(st): State<Arc<AppState>>) -> Response {
+    json_response(200, json!({"mode": st.selection_mode().as_str()}))
+}
+
+async fn selection_mode_set(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let mode = match body.get("mode").and_then(Value::as_str) {
+        Some("auto") => config::SelectionMode::Auto,
+        Some("fixed") => config::SelectionMode::Fixed,
+        _ => {
+            return json_response(
+                200,
+                json!({"ok": false, "error": "mode must be auto or fixed"}),
+            );
+        }
+    };
+    config::ensure_private_dir(&st.config_dir);
+    if config::write_private(
+        &st.config_dir.join(config::SELECTION_MODE_FILE),
+        mode.as_str(),
     )
+    .is_err()
+    {
+        return json_response(
+            200,
+            json!({"ok": false, "error": "could not save selection_mode"}),
+        );
+    }
+    if let Ok(mut current) = st.selection_mode.lock() {
+        *current = mode;
+    }
+    if let Ok(mut pins) = st.route_pins.lock() {
+        pins.clear();
+    }
+    st.log(&format!("◆ selection mode = {}", mode.as_str()));
+    json_response(200, json!({"ok": true, "mode": mode.as_str()}))
 }
 
 const PREVIEW_FIELDS: [&str; 14] = [
@@ -636,6 +713,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/keys/remove", post(keys_remove))
         .route("/api/keys/stats", get(keys_stats))
         .route("/api/model", get(model_get).post(model_set))
+        .route(
+            "/api/selection-mode",
+            get(selection_mode_get).post(selection_mode_set),
+        )
         .route("/api/presets", get(presets_get).post(presets_set))
         .route(
             "/api/cloudcode-scope",

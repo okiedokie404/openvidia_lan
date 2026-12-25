@@ -621,13 +621,27 @@ header{
 /* Reasoning toggle: a hybrid model emits nothing while it thinks, so this is
    the difference between a 2s and a 160s first token. */
 .btn-xs{padding:2px 7px;font-size:var(--nv-fs-1)}
-.think-row{display:inline-flex;align-items:center;gap:var(--nv-s-1);margin-top:var(--nv-s-1);flex-wrap:wrap}
-.effort-row{display:inline-flex;align-items:center;gap:var(--nv-s-1);margin-top:var(--nv-s-1);flex-wrap:wrap}
-.fallback-row{display:inline-flex;align-items:center;gap:var(--nv-s-1);margin-top:var(--nv-s-1);flex-wrap:wrap}
-.think-btn.active,.effort-btn.active,.fallback-btn.active{
+.selection-row,.think-row,.effort-row,.fallback-row{display:inline-flex;align-items:center;gap:var(--nv-s-1);margin-top:var(--nv-s-1);flex-wrap:wrap}
+.segmented{display:inline-flex;gap:2px}
+.selection-status{color:var(--nv-text-2)}
+.fixed-panel{
+  display:flex;flex-wrap:wrap;align-items:center;gap:var(--nv-s-2);
+  margin-top:var(--nv-s-1);padding:var(--nv-s-2);
+  border:1px solid var(--nv-line-soft);border-radius:var(--nv-r-plate);
+  background:rgba(118,185,0,0.05)
+}
+.fixed-panel.hidden{display:none}
+.fixed-field{display:inline-flex;align-items:center;gap:var(--nv-s-1);font-family:var(--nv-font-mono);font-size:var(--nv-fs-2);color:var(--nv-text-2)}
+.fixed-field select{
+  max-width:min(360px,60vw);padding:3px 6px;border:1px solid var(--nv-line-slot);border-radius:var(--nv-r-plate);
+  background:var(--nv-bg-2,var(--nv-slot-1));color:var(--nv-text);font-family:var(--nv-font-mono);font-size:var(--nv-fs-1)
+}
+.fixed-panel-acts{display:inline-flex;align-items:center;gap:var(--nv-s-1)}
+.think-btn.active,.effort-btn.active,.fallback-btn.active,.mode-btn.active{
   background:linear-gradient(180deg,var(--nv-accent) 0%,var(--nv-accent-deep) 100%);
   color:var(--nv-accent-ink);border-color:var(--nv-accent-line);font-weight:700
 }
+.mode-btn.pending{border-color:var(--nv-accent-line);color:var(--nv-accent)}
 
 /* Catalog status keeps stale data visible without claiming it is current. */
 .catalog-status{font-size:var(--nv-fs-2);color:var(--nv-text-2);line-height:1.5;margin-bottom:var(--nv-s-2);overflow-wrap:anywhere}

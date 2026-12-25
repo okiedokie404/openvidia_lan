@@ -986,6 +986,12 @@ fn choose_model(
     {
         return Ok(model);
     }
+    // Fixed mode uses the dashboard's active model for every alias, even when the
+    // legacy `cloudcode_model` file exists. Automatic mode keeps its Antigravity
+    // preference when no route matched.
+    if st.selection_mode() == crate::config::SelectionMode::Fixed {
+        return Ok(st.default_model());
+    }
     Ok(cloudcode_default(&st.config_dir).unwrap_or_else(|| st.default_model()))
 }
 
