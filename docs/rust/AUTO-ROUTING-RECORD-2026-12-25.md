@@ -159,3 +159,33 @@ Fix (in orward.rs, swap.rs, oute.rs):
    honestly instead.
 3. Tests: ision_fallback_needs_a_vision_proof (swap.rs). Docs: SMART-ROUTING
    "Failover inside one request", CHANGELOG Fixed.
+
+## 10. Addendum: fallback scope and the daily stats panel (same day)
+
+Two follow-ups after live testing still showed image requests stuck on 504:
+
+- The fallback toggle lived only inside the fixed-model panel, so auto mode
+  had no way to enable swaps; and the panel wrote the per-model scope of the
+  active model, which routing rarely serves. `web/index.html` moves the
+  `fallback-row` into the status cell in both modes; `web/main.js`
+  `setFallback` posts `{fallback, global: true}` immediately (no Apply
+  step); `webui.rs` `fallback_get`/`fallback_set` accept the `global`
+  flag and write the global `model_options.json` default, which `swap.rs`
+  `fallback_allowed` already honours for every model without its own
+  per-model entry. The fixed panel no longer duplicates the strategy; the i18n
+  keys `fixed_failure_*` were replaced by the neutral `fallback_*` set
+  plus `fallback_on_toast` / `fallback_off_toast`. Commit `9f3a2ca`.
+
+- The traffic history rows moved from the model health panel into the daily
+  panel, renamed Daily stats (`sec_bench`). `renderBench(data, history)`
+  renders `trafficStatRow` per model with today/7-day requests, end-to-end
+  tok/s, TTFT tooltips and a reliability badge, ordered by 7-day volume, then
+  bench quality rows for models without traffic; `pollBench` fetches
+  `/ops/bench` and `/ops/traffic` in parallel. `renderHealth(list)`
+  dropped the duplicated history block. The history test was rewritten against
+  `pollBench` in `dashboard.test.cjs` (57 tests). Commit `8ed42ef`.
+
+Operational note: after these commits the serving machine must run
+`./install.sh --service`; the vision swap also needs a fresh (6 h)
+`model-proof.json` entry with `vision: true` from a Check tools run on a
+VL model.

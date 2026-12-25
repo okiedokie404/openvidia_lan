@@ -6,9 +6,15 @@ OpenVidia has two selection modes, chosen from the dashboard and stored in
 - **Auto** (default): aliases are classified and routed through
   `instradamento.json`.
 - **Fixed**: every client alias uses the single dashboard active model
-  (`active_model`). The dashboard's "On failure" choice reuses the per-model
-  `fallback` setting: `off` is strict (503 when unavailable), `on` swaps to an
-  equal or stronger model from favorites or fresh passing checks.
+  (`active_model`).
+
+The dashboard's **Fallback** toggle is visible in both modes and writes the
+global `fallback` default in `model_options.json` (the click applies
+immediately): `off` is strict (a failing or hanging model returns its error
+honestly, 503/504), `on` swaps to an equal or stronger model from favorites or
+fresh passing checks. A per-model `fallback` entry still overrides the global
+value for that model. Image-carrying requests only land on a model with a
+fresh vision proof.
 
 Within Auto mode, OpenVidia chooses a model in three steps, in this order:
 

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The fallback toggle was only visible inside the fixed-model panel, so auto
+  mode had no way to enable swaps at all: image and timeout swaps stayed off
+  and requests stuck with a failing or hanging model until 504. The toggle now
+  sits in the status cell in both selection modes and applies immediately,
+  writing the global `fallback` default (per-model entries still win); the
+  fixed panel no longer duplicates the strategy.
+
 - An image request no longer sticks to a model that answers with timeouts. A
   read timeout (no first byte before the deadline) now swaps the request once to
   an equal-or-stronger fallback, the same way a queue deadline already did —
@@ -32,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   content-free daily rollup (`traffic-daily.jsonl`, 30 days) of per-model
   requests, reliability, wall time, completion and reasoning tokens and a TTFT
   histogram; the raw log keeps about 8 MB in seven rotated generations. The
-  dashboard Model health panel and `GET /ops/traffic` gain `history.today` and
+  dashboard Daily stats panel and `GET /ops/traffic` gain `history.today` and
   `history.week` windows with end-to-end tokens/s as the benchmark. The rollup
   feeds the dashboard only and does not reorder routes.
 
@@ -45,6 +52,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/get.sh`: one command installs the released Linux x86_64 build (`curl -fsSL <raw URL> | sh`, add `| sh -s -- --service` for the user service). It downloads the latest release, checks the `.sha256` file, unpacks the tarball and runs its `install.sh`; nothing is installed when the checksum differs. `scripts/get.test.sh` tests it against a fake release and runs in the Shellcheck job. The README and the site show the command.
 
 ### Changed
+
+- The daily panel is renamed **Daily stats** (每日統計) and leads with the
+  traffic history from the 30-day rollup: today and 7-day requests, end-to-end
+  tok/s, TTFT percentiles in the tooltip and a reliability badge, ordered by
+  7-day volume. Nightly Team bench quality rows follow for models without
+  traffic. The Model health panel keeps per-request counters without the
+  duplicated history lines.
 
 - The CLI Setup snippets default to the `openvidia` alias instead of the active
   model, matching what `openvidia-rs setup` writes into opencode and Jcode.
