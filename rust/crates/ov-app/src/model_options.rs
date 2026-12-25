@@ -361,6 +361,38 @@ pub fn read_setting(opts: &Value, model: &str, key: &str, default: &str) -> (Str
 /// `POST` of the same three settings: `auto_value` removes the per-model entry (the
 /// thinking/effort "auto"); an empty `model` sets the global value. Fallback uses
 /// explicit `off`/`on`; legacy `auto` is accepted as an alias for `on` by the API.
+/// Removes every per-model `fallback` override, keeping `fallback_to` and
+/// `reasoning_effort` entries. The dashboard fallback toggle writes the global
+/// default and no UI writes per-model `fallback` anymore, so leftovers from
+/// older builds must not silently veto the switch the user just set. Returns
+/// the number of overrides removed.
+pub fn clear_per_model_fallback(dir: &Path) -> std::io::Result<usize> {
+    let mut opts = load(dir);
+    let mut cleared = 0usize;
+    if let Some(Value::Object(per)) = opts.get_mut("per_model") {
+        let mut emptied: Vec<String> = Vec::new();
+        for (model, entry) in per.iter_mut() {
+            if let Some(fields) = entry.as_object_mut() {
+                if fields.remove("fallback").is_some() {
+                    cleared += 1;
+                }
+                if fields.is_empty() {
+                    emptied.push(model.clone());
+                }
+            }
+        }
+        for model in emptied {
+            per.remove(&model);
+        }
+    }
+    if cleared > 0 {
+        let text = serde_json::to_string_pretty(&opts).map_err(std::io::Error::other)?;
+        crate::config::ensure_private_dir(dir);
+        crate::config::write_private(&dir.join("model_options.json"), &text)?;
+    }
+    Ok(cleared)
+}
+
 /// Saves `model_options.json` (the one file this module writes, on an explicit dashboard action).
 pub fn write_setting(
     dir: &Path,
@@ -410,7 +442,30 @@ mod tests {
         d
     }
 
-    // tests/test_proxy.py:833 — a per-model setting beats the global one.
+    // A leftover per-model `fallback` must not veto the global toggle: the
+    // clear pass drops only `fallback` entries and keeps the rest.
+    #[test]
+    fn clearing_the_global_fallback_drops_per_model_overrides_only() {
+        let d = tmp_with(Some(
+            r#"{"fallback": "off", "per_model": {
+                "z-ai/glm-5.3-flash": {"fallback": "off", "fallback_to": ["a/b"], "reasoning_effort": "high"},
+                "vendor/empty": {"fallback": "on"}
+            }}"#,
+        ));
+        assert_eq!(clear_per_model_fallback(d.path()).unwrap(), 2);
+        let opts = load(d.path());
+        let per = opts.get("per_model").unwrap();
+        let glm = per.get("z-ai/glm-5.3-flash").unwrap();
+        assert!(glm.get("fallback").is_none());
+        assert_eq!(glm.get("fallback_to").unwrap(), &json!(["a/b"]));
+        assert_eq!(glm.get("reasoning_effort").unwrap(), &json!("high"));
+        assert!(per.get("vendor/empty").is_none());
+        assert_eq!(opts.get("fallback").unwrap(), &json!("off"));
+        // Nothing left to clear: idempotent, and the file is not rewritten.
+        assert_eq!(clear_per_model_fallback(d.path()).unwrap(), 0);
+    }
+
+    // tests/test_proxy.py:833 - a per-model setting beats the global one.
     #[test]
     fn per_model_beats_the_global_setting() {
         let d = tmp_with(Some(

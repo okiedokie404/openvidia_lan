@@ -215,3 +215,29 @@ Runtime checklist for the serving machine: rebuild and restart
 (`./install.sh --service`), confirm `GET /api/fallback?global=1` (with the
 control token) reports `fallback: "on"`, and keep a fresh Check tools run on
 the VL model so `model-proof.json` carries `vision: true` within 6 h.
+
+## 12. Addendum: a leftover per-model fallback vetoed the global toggle (2026-12-26)
+
+After the fallback fix the dashboard log still read `read timeout without a
+swap: fallback off` even though the user had clicked the global toggle on.
+`fallback_allowed` gives `per_model.<requested>.fallback` precedence over the
+global value, and the pre-e91321b fixed-model panel wrote per-model
+`fallback` values that no current UI can clear: the toggle now writes
+`global: true` only. A single stale `off` for the requested model therefore
+disabled every swap site for it, while the dashboard showed the global
+switch as on.
+
+Fix:
+
+1. `model_options::clear_per_model_fallback` removes every per-model
+   `fallback` entry (keeping `fallback_to` and `reasoning_effort`, dropping
+   entries left empty); `webui::fallback_set` runs it on every global write
+   and logs `cleared N per-model fallback overrides`.
+2. Test `clearing_the_global_fallback_drops_per_model_overrides_only`
+   (model_options.rs).
+3. SMART-ROUTING notes that per-model `fallback` still wins and that the
+   global toggle clears leftovers.
+
+Immediate relief on an unrebuilt machine: `POST /api/fallback` with
+`{"fallback":"on","model":"<requested>"}` writes a per-model `on` that
+outranks the stale `off`.

@@ -157,7 +157,10 @@ in the order they can fire:
 
 Each trigger fires once per request, honors `X-OpenVidia-Strict-Model: 1`,
 `fallback: "off"` and explicit `fallback_to` lists, and is logged to
-`failover.jsonl`. A request that carries an image never lands on a text-only
+`failover.jsonl`. Per-model `fallback` entries still beat the global default;
+the dashboard toggle writes the global default and clears leftover per-model
+`fallback` overrides from older builds (their `fallback_to` lists and effort
+settings are kept). A request that carries an image never lands on a text-only
 model: the target must carry a fresh vision proof. Because no text model can
 serve such a request at all, when no equal-or-stronger model has a vision
 proof the proxy swaps to the best-ranked vision-proven model instead of

@@ -18,8 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reason (fallback off, no vision proof, no stronger class, no usable key
   pool).
 
-- The fallback toggle was only visible inside the fixed-model panel, so auto
-  mode had no way to enable swaps at all: image and timeout swaps stayed off
+- A leftover per-model `fallback` entry silently vetoed the global toggle:
+  `fallback_allowed` gives per-model settings precedence, and the old UI had
+  written per-model `fallback` values that no interface could clear. Setting
+  the global toggle now removes every per-model `fallback` override (keeping
+  `fallback_to` and effort settings) and logs how many were dropped.
+
+- The fallback toggle was only visible inside the fixed-model panel, so auto  mode had no way to enable swaps at all: image and timeout swaps stayed off
   and requests stuck with a failing or hanging model until 504. The toggle now
   sits in the status cell in both selection modes and applies immediately,
   writing the global `fallback` default (per-model entries still win); the

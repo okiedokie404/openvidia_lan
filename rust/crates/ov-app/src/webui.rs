@@ -476,6 +476,18 @@ async fn fallback_set(State(st): State<Arc<AppState>>, body: Bytes) -> Response 
     };
     let model = if v.get("global").and_then(Value::as_bool) == Some(true) {
         // Global default: every model not carrying its own per-model fallback.
+        // No UI writes per-model `fallback` anymore, so older-build leftovers
+        // would silently veto the switch the user just set; clear them.
+        match crate::model_options::clear_per_model_fallback(&st.config_dir) {
+            Ok(n) if n > 0 => st.log(&format!("◆ cleared {n} per-model fallback overrides")),
+            Ok(_) => {}
+            Err(_) => {
+                return json_response(
+                    200,
+                    json!({"ok": false, "error": "could not save model_options.json"}),
+                );
+            }
+        }
         String::new()
     } else {
         v.get("model")
