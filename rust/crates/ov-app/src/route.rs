@@ -471,6 +471,7 @@ pub fn choose(
             &|m| pool.is_model_unavailable(m),
             requested,
             vision,
+            false,
         )
     };
     let rules = Rules {

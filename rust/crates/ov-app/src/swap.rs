@@ -3,8 +3,13 @@
 //! The honest-fallback rule is kept to the letter: a swap goes only to a model of the same
 //! class or a higher one, or to the user's explicit `fallback_to` list; a model of unknown
 //! class is never swapped implicitly; `X-OpenVidia-Strict-Model: 1` and `fallback: "off"`
-//! forbid swaps. The decision logic is pure (it takes closures), so it is testable
-//! without a pool.
+//! forbid swaps. One exception, by decision on 26 Dec: a `not-served` (404) swap may
+//! downgrade as a last resort, because a model that does not exist for the account has no
+//! meaningful quality class — the caller logs the downgrade. Candidate sources, in order:
+//! explicit `fallback_to`, dashboard presets, the routing table (`instradamento.json`,
+//! the user's maintained list of models that actually work), the preferred model, fresh
+//! validations. No model id is hardcoded as a default target. The decision logic is pure
+//! (it takes closures), so it is testable without a pool.
 
 use std::io::Write;
 use std::path::Path;
@@ -194,14 +199,48 @@ pub fn load_presets(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The models assigned in `instradamento.json`, deduplicated in file order:
+/// the routing table is the list the user maintains of models that actually
+/// work, so its entries are swap candidates too (still subject to the class
+/// floor and the caller's unavailability filter).
+pub fn load_routing_models(dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join(crate::app::ROUTING_FILE)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (_, entries) in &crate::routing::parse(&text).rotte {
+        for e in entries {
+            if is_valid_model_id(&e.modello) && !out.contains(&e.modello) {
+                out.push(e.modello.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Presets plus routing-table entries, deduplicated: presets keep their
+/// priority, the routing table follows in file order.
+fn assigned_models(dir: &Path) -> Vec<String> {
+    let mut out = load_presets(dir);
+    for m in load_routing_models(dir) {
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// `get_fallback_model` (`failover.py:130-165`). `circuit_open` says whether a model's
-/// circuit is open; `passed` lists the models with fresh passing evidence.
+/// circuit is open; `passed` lists the models with fresh passing evidence. With
+/// `allow_downgrade` (the `not-served` 404 swap), a last resort picks the best-ranked
+/// usable candidate when no equal-or-stronger model exists.
 pub fn get_fallback_model(
     opts: &Value,
     presets: &[String],
     passed: &[String],
     circuit_open: &dyn Fn(&str) -> bool,
     requested: &str,
+    allow_downgrade: bool,
 ) -> Option<String> {
     let usable = |m: &str| m != requested && !circuit_open(m);
     if let Some(explicit) = explicit_targets(opts, requested) {
@@ -215,32 +254,66 @@ pub fn get_fallback_model(
     if passed.iter().any(|m| m == PREFERRED) && allowed(PREFERRED) {
         return Some(PREFERRED.to_string());
     }
-    passed.iter().find(|m| allowed(m)).cloned()
+    if let Some(m) = passed.iter().find(|m| allowed(m)) {
+        return Some(m.clone());
+    }
+    if !allow_downgrade {
+        return None;
+    }
+    // Last resort: the requested model is not served at all, so the class
+    // floor has nothing to protect. The best-ranked usable candidate wins.
+    let best = |list: &[String]| -> Option<String> {
+        let mut picked: Option<(&String, usize)> = None;
+        for m in list {
+            if !usable(m) {
+                continue;
+            }
+            let r = rank(m, opts).unwrap_or(0);
+            if picked.map_or(true, |(_, br)| r > br) {
+                picked = Some((m, r));
+            }
+        }
+        picked.map(|(m, _)| m.clone())
+    };
+    best(presets).or_else(|| best(passed))
 }
 
-/// Same as [`get_fallback_model`], reading presets, options and validations from `dir`.
+/// Same as [`get_fallback_model`], reading presets, the routing table, options
+/// and validations from `dir`.
 pub fn pick_fallback(
     dir: &Path,
     circuit_open: &dyn Fn(&str) -> bool,
     requested: &str,
+    allow_downgrade: bool,
 ) -> Option<String> {
     let opts = model_options::load(dir);
     let passed = ValidationStore::new(dir).passed();
-    get_fallback_model(&opts, &load_presets(dir), &passed, circuit_open, requested)
+    get_fallback_model(
+        &opts,
+        &assigned_models(dir),
+        &passed,
+        circuit_open,
+        requested,
+        allow_downgrade,
+    )
 }
 
 /// [`pick_fallback`] with a vision guard: when `vision_required` (the request
 /// carries image content), the target must carry a fresh vision proof. An image
 /// request must never land on a text-only model just because it shares the
 /// quality class. The user's explicit `fallback_to` list is still honored as-is.
+/// The vision path always ends on the best-ranked proven VL model (no text
+/// model can serve the request at all), so `allow_downgrade` matters only for
+/// the text path.
 pub fn pick_fallback_vision(
     dir: &Path,
     circuit_open: &dyn Fn(&str) -> bool,
     requested: &str,
     vision_required: bool,
+    allow_downgrade: bool,
 ) -> Option<String> {
     if !vision_required {
-        return pick_fallback(dir, circuit_open, requested);
+        return pick_fallback(dir, circuit_open, requested, allow_downgrade);
     }
     let opts = model_options::load(dir);
     let proofs = ProofStore::new(dir).load(ov_probe::clock::now() as u64);
@@ -250,7 +323,7 @@ pub fn pick_fallback_vision(
         .into_iter()
         .filter(|m| sees(m))
         .collect();
-    let presets: Vec<String> = load_presets(dir)
+    let assigned: Vec<String> = assigned_models(dir)
         .into_iter()
         .filter(|m| sees(m))
         .collect();
@@ -267,7 +340,7 @@ pub fn pick_fallback_vision(
     let stronger = |m: &str| {
         usable(m) && floor.map_or(true, |f| rank(m, &opts).is_some_and(|r| r >= f))
     };
-    if let Some(m) = presets.iter().find(|m| stronger(m)) {
+    if let Some(m) = assigned.iter().find(|m| stronger(m)) {
         return Some(m.clone());
     }
     if let Some(m) = passed.iter().find(|m| stronger(m)) {
@@ -288,7 +361,16 @@ pub fn pick_fallback_vision(
         }
         picked.map(|(m, _)| m.clone())
     };
-    best(&presets).or_else(|| best(&passed))
+    best(&assigned).or_else(|| best(&passed))
+}
+
+/// Whether `model` is strictly weaker than `requested` by class rank; unknown
+/// classes are never weaker.
+pub fn is_weaker(model: &str, requested: &str, opts: &Value) -> bool {
+    match (rank(model, opts), rank(requested, opts)) {
+        (Some(a), Some(b)) => a < b,
+        _ => false,
+    }
 }
 
 /// Why no swap target qualified: every considered candidate, named with its
@@ -324,7 +406,7 @@ pub fn fallback_dead_end(
         return parts.join(", ");
     }
     let floor = rank(requested, &opts);
-    let mut order = load_presets(dir);
+    let mut order = assigned_models(dir);
     for m in ValidationStore::new(dir).passed() {
         if !order.contains(&m) {
             order.push(m);
@@ -473,32 +555,75 @@ mod tests {
         let o = json!({"per_model": {"a/dead": {"fallback_to": ["b/open", "c/ok", "d/ok"]}}});
         let open = |m: &str| m == "b/open";
         assert_eq!(
-            get_fallback_model(&o, &[], &[], &open, "a/dead"),
+            get_fallback_model(&o, &[], &[], &open, "a/dead", false),
             Some("c/ok".into())
         );
         let none = json!({"per_model": {"a/dead": {"fallback_to": []}}});
         assert_eq!(
-            get_fallback_model(&none, &[], &[], &none_open, "a/dead"),
+            get_fallback_model(&none, &[], &[], &none_open, "a/dead", false),
             None
         );
     }
 
     // 26 Dec, the measured case: `nvidia/nemotron-3-ultra-550b-a55b` answered an
     // account-scoped 404 on every key and the swap died with "no preset or
-    // passing model of an equal or stronger class". The shipped defaults now
-    // give it an explicit fallback chain, honored in order and skipping an
-    // unavailable target.
+    // passing model of an equal or stronger class". The routing table is the
+    // user's maintained list of models that actually work, so its entries are
+    // swap candidates too; no model id is hardcoded as a default target.
     #[test]
-    fn nemotron_ultra_has_a_default_fallback_chain() {
-        let o = opts();
+    fn routing_entries_are_swap_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("instradamento.json"),
+            r#"{"rotte": {"code:easy:any": [
+                {"modello": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+                {"modello": "mistralai/mistral-large-4"}
+            ]}}"#,
+        )
+        .unwrap();
+        // mistral-large is frontier like the requested ultra; super-vl is one class down.
         assert_eq!(
-            get_fallback_model(&o, &[], &[], &none_open, "nvidia/nemotron-3-ultra-550b-a55b"),
-            Some("moonshotai/kimi-k3.1-pro".into())
+            pick_fallback(dir.path(), &none_open, "nvidia/nemotron-3-ultra-550b-a55b", false),
+            Some("mistralai/mistral-large-4".into())
         );
-        let kimi_down = |m: &str| m == "moonshotai/kimi-k3.1-pro";
+        // Presets keep their priority over the routing table.
+        std::fs::write(dir.path().join("presets.json"), r#"["z-ai/glm-5.3-flash"]"#).unwrap();
         assert_eq!(
-            get_fallback_model(&o, &[], &[], &kimi_down, "nvidia/nemotron-3-ultra-550b-a55b"),
-            Some("stepfun-ai/step-5-preview".into())
+            pick_fallback(dir.path(), &none_open, "deepseek-ai/deepseek-v4-flash", false),
+            Some("z-ai/glm-5.3-flash".into())
+        );
+    }
+
+    // A `not-served` (404) swap may downgrade as a last resort: a model that
+    // does not exist for the account has no meaningful quality class, so the
+    // best-ranked usable candidate beats a guaranteed 404. Every other reason
+    // keeps the honest floor.
+    #[test]
+    fn not_served_swap_downgrades_as_a_last_resort() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("presets.json"),
+            r#"["nvidia/nemotron-3.5-super-vl-120b-a12b"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_fallback(dir.path(), &none_open, "nvidia/nemotron-3-ultra-550b-a55b", false),
+            None
+        );
+        assert_eq!(
+            pick_fallback(dir.path(), &none_open, "nvidia/nemotron-3-ultra-550b-a55b", true),
+            Some("nvidia/nemotron-3.5-super-vl-120b-a12b".into())
+        );
+        // The best-ranked wins, not the first: omni (small) loses to super-vl.
+        std::fs::write(
+            dir.path().join("presets.json"),
+            r#"["nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_fallback(dir.path(), &none_open, "nvidia/nemotron-3-ultra-550b-a55b", true),
+            Some("nvidia/nemotron-3.5-super-vl-120b-a12b".into())
         );
     }
 
@@ -550,18 +675,19 @@ mod tests {
                 &presets,
                 &[],
                 &none_open,
-                "deepseek-ai/deepseek-v4-flash"
+                "deepseek-ai/deepseek-v4-flash",
+                false
             ),
             // deepseek-v4-flash matches "*-flash*" first => fast; glm-5.3-flash is fast too.
             Some("z-ai/glm-5.3-flash".into())
         );
         assert_eq!(
-            get_fallback_model(&o, &presets, &[], &none_open, "moonshotai/kimi-k3.2"),
+            get_fallback_model(&o, &presets, &[], &none_open, "moonshotai/kimi-k3.2", false),
             Some("mistralai/mistral-large-4".into())
         );
         // unknown class for the requested model: no implicit swap.
         assert_eq!(
-            get_fallback_model(&o, &presets, &[], &none_open, "vendor/unknown-model"),
+            get_fallback_model(&o, &presets, &[], &none_open, "vendor/unknown-model", false),
             None
         );
     }
@@ -604,6 +730,7 @@ mod tests {
                 dir.path(),
                 &none_open,
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                false,
                 false
             ),
             Some("openai/gpt-oss-120b".into())
@@ -613,7 +740,8 @@ mod tests {
                 dir.path(),
                 &none_open,
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
-                true
+                true,
+                false
             ),
             Some("qwen/qwen2.5-vl-72b".into())
         );
@@ -624,7 +752,8 @@ mod tests {
                 dir.path(),
                 &none_open,
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
-                true
+                true,
+                false
             ),
             None
         );
@@ -666,12 +795,12 @@ mod tests {
         .unwrap();
         // glm is frontier and the only proven VL model is strong: still swap.
         assert_eq!(
-            pick_fallback_vision(dir.path(), &none_open, "z-ai/glm-5.3-flash", true),
+            pick_fallback_vision(dir.path(), &none_open, "z-ai/glm-5.3-flash", true, false),
             Some("qwen/qwen2.5-vl-72b".into())
         );
         // Unknown class for the requested model does not disable the swap.
         assert_eq!(
-            pick_fallback_vision(dir.path(), &none_open, "vendor/unknown-model", true),
+            pick_fallback_vision(dir.path(), &none_open, "vendor/unknown-model", true, false),
             Some("qwen/qwen2.5-vl-72b".into())
         );
     }
@@ -685,7 +814,7 @@ mod tests {
             PREFERRED.to_string(),
         ];
         assert_eq!(
-            get_fallback_model(&o, &[], &passed, &none_open, "qwen/qwen4"),
+            get_fallback_model(&o, &[], &passed, &none_open, "qwen/qwen4", false),
             Some(PREFERRED.into())
         );
     }

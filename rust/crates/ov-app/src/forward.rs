@@ -493,6 +493,7 @@ async fn forward_inner(
                 &|m| pool.is_model_unavailable(m),
                 &model,
                 vision_request,
+                false,
             );
             match target {
                 Some(t) if req.payload.as_ref().is_some_and(Value::is_object) => {
@@ -572,6 +573,7 @@ async fn forward_inner(
                     &|m| pool.is_model_unavailable(m),
                     &model,
                     vision_request,
+                    false,
                 )
             } else {
                 None
@@ -622,6 +624,7 @@ async fn forward_inner(
                     &|m| pool.is_model_unavailable(m),
                     &model,
                     vision_request,
+                    false,
                 )
             } else {
                 None
@@ -736,6 +739,7 @@ async fn forward_inner(
                     &|m| pool.is_model_unavailable(m),
                     &model,
                     true,
+                    false,
                 )
             } else {
                 None
@@ -798,6 +802,7 @@ async fn forward_inner(
                     &|m| pool.is_model_unavailable(m) || tried.contains(m),
                     &requested,
                     vision_request,
+                    false,
                 );
                 if let Some(t) = target {
                     let fresh = st.pool.candidates(&t);
@@ -900,6 +905,7 @@ async fn forward_inner(
                 &unavailable,
                 &requested,
                 vision_request,
+                true,
             ) else {
                 not_served_dead_end = swap::fallback_dead_end(
                     &st.config_dir,
@@ -920,9 +926,13 @@ async fn forward_inner(
                 ));
                 continue;
             }
-            st.log(&format!(
-                "⇄ {model} not served (404) → failover to {t}"
-            ));
+            let opts = model_options::load(&st.config_dir);
+            let verb = if swap::is_weaker(&t, &requested, &opts) {
+                "downgrade to"
+            } else {
+                "failover to"
+            };
+            st.log(&format!("⇄ {model} not served (404) → {verb} {t}"));
             let next_swap = Failover {
                 requested: requested.clone(),
                 served: t.clone(),
@@ -1012,9 +1022,9 @@ async fn forward_inner(
         let why = if !swap::fallback_allowed(&opts, requested, strict_header(&req)) {
             "fallback off".to_string()
         } else if not_served_hops == 0 {
-            format!("no preset or passing model of an equal or stronger class{detail}")
+            format!("no usable swap candidate, not even a downgrade{detail}")
         } else {
-            format!("no further equal-or-stronger fallback after {not_served_hops} hop(s){detail}")
+            format!("no further fallback after {not_served_hops} hop(s), not even a downgrade{detail}")
         };
         if not_served_hops == 0 {
             st.log(&format!(

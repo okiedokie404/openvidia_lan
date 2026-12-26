@@ -733,19 +733,21 @@ async fn a_404_reaches_the_configured_fallback() {
 // 26 Dec: `nvidia/nemotron-3-ultra-550b-a55b` answered `Function ... Not found
 // for account` on every key and the swap died with "no preset or passing model
 // of an equal or stronger class": no fallback_to, no frontier preset. The
-// shipped defaults now carry its fallback chain, so a bare `fallback: "on"` is
-// enough to leave the dead model.
+// routing table is now a candidate source and a `not-served` swap may
+// downgrade as a last resort, so the request lands on the working model the
+// user actually assigned.
 #[tokio::test]
-async fn a_404_on_nemotron_ultra_uses_the_default_fallback_chain() {
+async fn a_404_on_nemotron_ultra_downgrades_to_a_routing_model() {
     let opts = json!({"fallback": "on"});
-    let e = env(ULTRA, Some(opts), json!([ULTRA])).await;
+    let routing = json!({"rotte": {"code:easy:any": [{"modello": LIGHTNING}]}});
+    let e = env_full_with(ULTRA, Some(opts), json!([]), Some(routing), None).await;
     mount_model(
         &e.server,
         ULTRA,
         ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY),
     )
     .await;
-    mount_model(&e.server, KIMI, chat_ok(KIMI)).await;
+    mount_model(&e.server, LIGHTNING, chat_ok(LIGHTNING)).await;
     let (status, headers, body) = post(
         &e.built.router,
         "/v1/chat/completions",
@@ -759,7 +761,7 @@ async fn a_404_on_nemotron_ultra_uses_the_default_fallback_chain() {
             .unwrap()
             .to_str()
             .unwrap(),
-        KIMI
+        LIGHTNING
     );
     assert_eq!(
         headers
@@ -767,8 +769,10 @@ async fn a_404_on_nemotron_ultra_uses_the_default_fallback_chain() {
             .unwrap()
             .to_str()
             .unwrap(),
-        format!("{ULTRA} -> {KIMI}; motivo=not-served")
+        format!("{ULTRA} -> {LIGHTNING}; motivo=not-served")
     );
+    let log = std::fs::read_to_string(e.data_path.join("failover.jsonl")).unwrap();
+    assert!(log.contains("not-served"), "{log}");
 }
 
 // Without a configured fallback the client still gets the 404, never a silent swap.

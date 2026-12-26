@@ -186,9 +186,14 @@ only inside the vision-proven set. When a swap is skipped, the dashboard log
 names the reason (`fallback off`, no vision proof, no stronger class, no usable
 key pool) and, for a 404 dead end, every candidate with the reason it was
 skipped (`unavailable`, `no vision proof`, `<class> < <floor>`, or the explicit
-list). The shipped defaults give `nvidia/nemotron-3-ultra-550b-a55b` an
-explicit fallback chain (`moonshotai/kimi-k3.1-pro`, then
-`stepfun-ai/step-5-preview`), so a 404 on every key still answers. Because a read timeout means nothing reached the client, the
+list). Swap candidates come, in order, from explicit `fallback_to` lists, the
+dashboard presets, the routing table (`instradamento.json` — the list the user
+maintains of models that actually work), the preferred model and fresh
+validations; no model id is hardcoded as a default fallback target. A
+`not-served` (404) swap may downgrade to the best-ranked usable candidate as a
+last resort — a model that does not exist for the account has no meaningful
+quality class — and is logged as `not served (404) → downgrade to <model>`;
+every other swap reason keeps the honest floor. Because a read timeout means nothing reached the client, the
 `timeout` swap replays nothing; it exists so a model that hangs (or times out
 on a large image's prefill) does not burn its full read deadline on every
 request while the circuit needs three failures to open. A 404 never opens the

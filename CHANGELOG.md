@@ -12,12 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nvidia/nemotron-3-ultra-550b-a55b` had no `fallback_to` in the shipped
   defaults, and no preset or validated model of its `frontier` class may be
   swapped to implicitly, so an account-scoped 404 on every key ended the
-  request without a swap. The defaults now carry its explicit fallback chain
-  (`moonshotai/kimi-k3.1-pro`, then `stepfun-ai/step-5-preview`), tried in
-  order and skipping an unavailable or already-tried target. When a 404 still
-  ends without a swap, the log now names every candidate and why it was
-  skipped (`unavailable`, `no vision proof`, `<class> < <floor>`, or the
-  explicit list), so the dead end is diagnosable from the log alone.
+  request without a swap. The routing table (`instradamento.json`) is now a
+  swap-candidate source after the presets — it is the list the user maintains
+  of models that actually work — and a `not-served` (404) swap may downgrade
+  to the best-ranked usable candidate as a last resort, because a model that
+  does not exist for the account has no meaningful quality class. The swap is
+  logged as `not served (404) → downgrade to <model>`; every other swap
+  reason keeps the honest floor. No model id is hardcoded as a default
+  fallback target anymore. When a 404 still ends without a swap, the log now
+  names every candidate and why it was skipped (`unavailable`, `no vision
+  proof`, `<class> < <floor>`, or the explicit list), so the dead end is
+  diagnosable from the log alone.
 
 - An account-scoped NVIDIA NIM 404 (`Function '<id>': Not found for
   account '<hash>'`) stopped key rotation on the first key, failed the request
