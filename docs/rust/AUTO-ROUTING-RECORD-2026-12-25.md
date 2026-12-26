@@ -283,3 +283,24 @@ Fix: forward.rs now logs `request rejected by <model>: <detail>` (body
 truncated to 200 chars) whenever a deterministic rejection reaches the
 client. Next occurrence shows which parameter the swapped-to model
 refused.
+## 15. Addendum: the silent 404 dead end (2026-12-26)
+
+Retest of the non-image swap: `stepfun-ai/step-5-preview` read-timeout-
+swapped to `qwen/qwen4-35b-a3b` (`⇄` line present), then the agent saw
+"invalid request" and the dashboard log went silent. Reading forward.rs:
+a NotServed (404) outcome from the swapped-to model takes the 404-swap
+path; when no candidate is found it falls through to the final error and
+the 404 reaches the client with no log line at all. OpenCode renders a
+4xx as "invalid request".
+
+Most likely chain on this deployment: stepfun (configured fallback
+target) hangs past 90 s, qwen4-35b is in the candidate pool but not
+served, the 404-swap finds no equal-or-stronger candidate, 404 to the
+agent.
+
+Fix: the terminal NotServed failure is now logged after the provider
+fallback attempt (`not served (404) without a swap: <why>`, or `swap
+target <model> not served (404) as well; no further hop` when the
+post-swap model itself 404s). The candidate pool itself is the real
+issue: models in presets/fallback lists must be re-probed; a 404 model
+sitting in the pool wastes a hop on every chain.

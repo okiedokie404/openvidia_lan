@@ -802,6 +802,7 @@ async fn forward_inner(
     // model: the configured fallback is exactly the answer to that, so swap to it and
     // try once more before returning the 404 to the client (13 Dec: 15.9k 404 in one
     // hour while `stepfun-ai/step-5-preview`, the configured target, was healthy).
+    let mut not_served_swapped = false;
     if outcome.class == Some(FailureClassTag::NotServed) && req.provider_fallback {
         // Safe for streaming chat too: nothing has reached the client before the
         // upstream opens (only the protocol shims pre-write events, and they set
@@ -861,15 +862,36 @@ async fn forward_inner(
                     });
                 }
                 outcome = retried.outcome;
+                not_served_swapped = true;
             }
         }
     }
+    // The other silent dead end: a 404 that reaches the client after the 404
+    // swap found nothing (or the swapped-to model is not served either). The
+    // agent reports "invalid request" and the dashboard showed nothing between
+    // the swap line and the end. Name the dead end. Logged after the provider
+    // fallback attempt, so a rescue is not misreported.
     if req.provider_fallback
         && !streaming_chat
         && let Some(mut f) = provider_fallback(st, &req, &model).await
     {
         f.permit = permit.take();
         return Ok(f);
+    }
+    if outcome.class == Some(FailureClassTag::NotServed) && !not_served_swapped {
+        let opts = model_options::load(&st.config_dir);
+        let why = if !swap::fallback_allowed(&opts, &model, strict_header(&req)) {
+            "fallback off".to_string()
+        } else {
+            "no preset or passing model of an equal or stronger class".to_string()
+        };
+        st.log(&format!(
+            "⇄ {model} not served (404) without a swap: {why}"
+        ));
+    } else if outcome.class == Some(FailureClassTag::NotServed) {
+        st.log(&format!(
+            "⇄ swap target {model} not served (404) as well; no further hop"
+        ));
     }
     if outcome.class == Some(FailureClassTag::QueueTimeout) {
         return Err(Failure {

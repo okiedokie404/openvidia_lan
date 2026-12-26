@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A 404 dead end after a model swap was silent: when the swapped-to model is
+  not served either, or no equal-or-stronger candidate exists, the 404
+  reached the agent as "invalid request" with nothing in the dashboard log
+  between the swap line and the end. The terminal failure is now logged
+  (`not served (404) without a swap: <why>` / `swap target <model> not
+  served (404) as well; no further hop`).
+
 - A 400/422 rejection that reached the agent after a model swap was invisible
   in the dashboard log, so "invalid request" could not be attributed to a
   field the swapped-to model disliked. The rejection body is now logged
