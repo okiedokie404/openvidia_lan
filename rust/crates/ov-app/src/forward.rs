@@ -779,6 +779,18 @@ async fn forward_inner(
                 }
             }
         }
+        // A rejection that reaches the client was invisible in the dashboard log:
+        // after a model swap the agent only sees "invalid request", with no way
+        // to tell which field the swapped-to model disliked. Log the body.
+        if outcome.class == Some(FailureClassTag::Deterministic) {
+            let detail: String = outcome.body.chars().take(200).collect();
+            let why = if detail.is_empty() {
+                format!("status {last_status}")
+            } else {
+                detail
+            };
+            st.log(&format!("request rejected by {model}: {why}"));
+        }
         return Err(Failure {
             status: if last_status == 0 { 400 } else { last_status },
             body: json!({"error": error_message(&outcome, "request rejected"), "last_upstream_status": last_status}),

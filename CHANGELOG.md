@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A 400/422 rejection that reached the agent after a model swap was invisible
+  in the dashboard log, so "invalid request" could not be attributed to a
+  field the swapped-to model disliked. The rejection body is now logged
+  (`request rejected by <model>: <detail>`), alongside the swap line.
+
 - The vision check mislabeled vision-capable models. The probe payload sent
   `chat_template_kwargs` together with the image (several VL chat templates
   reject that combination) over a 1x1 pixel image (some processors refuse

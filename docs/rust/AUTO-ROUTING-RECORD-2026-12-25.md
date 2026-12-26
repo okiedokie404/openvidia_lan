@@ -265,3 +265,21 @@ Fix (ov-probe/src/net.rs, proof.rs; ov-app/src/prober.rs):
    provider's own reason.
 
 Test `vision_retries_without_template_arguments` covers the retry path.
+## 14. Addendum: two non-image swap observations (2026-12-26)
+
+1. `nvidia/nemotron-3-ultra-550b-a55b` returned 404 and the agent stopped.
+   By design: the ultra model is the top quality class, no equal-or-stronger
+   candidate exists, and downgrades are never automatic. To allow a
+   downgrade for one model, set an explicit `fallback_to` list for it
+   (explicit targets are honored as-is, without the class filter).
+2. `stepfun-ai/step-5-preview` read-timeout-swapped to `qwen/qwen4-35b-a3b`
+   (the `⇄` line), then qwen rejected the payload with a 4xx which was
+   relayed as "invalid request". A deterministic rejection is not a swap
+   trigger: it is presumed to be about the request, and model-shopping on
+   400 would burn keys. But the refusal body was never logged, so the
+   failure was undiagnosable from the dashboard.
+
+Fix: forward.rs now logs `request rejected by <model>: <detail>` (body
+truncated to 200 chars) whenever a deterministic rejection reaches the
+client. Next occurrence shows which parameter the swapped-to model
+refused.
