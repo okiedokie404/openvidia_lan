@@ -22,7 +22,10 @@ use serde_json::{Value, json};
 
 use crate::forward::{AppState, Failure, Forwarded, MAX_BODY_BYTES, Request};
 use crate::guard::{Guard, guard_middleware};
-use crate::upstream::{OpenedBody, STRIPPED_RESPONSE_HEADERS, StreamError, stream_error};
+use crate::upstream::{
+    OpenedBody, STRIPPED_RESPONSE_HEADERS, StreamError, sse_error_detail, sse_json_error,
+    stream_error,
+};
 
 pub fn json_response(status: u16, body: Value) -> Response {
     (
@@ -129,6 +132,7 @@ pub fn forwarded_response(
                 None => rest.next().await.map_err(|e| match e {
                     StreamError::Interrupted => "upstream stream interrupted",
                     StreamError::TooLarge => "upstream stream event too large",
+                    StreamError::Provider(_) => "upstream stream reported an error",
                 }),
             },
             OpenedBody::Raw(resp) => resp
@@ -141,8 +145,22 @@ pub fn forwarded_response(
                 if s.streaming {
                     if let Ok(frames) = s.splitter.push(&b) {
                         for frame in frames {
+                            let event_is_error = frame.event.as_deref() == Some("error");
                             if let Some(data) = frame.data {
                                 if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                                    let in_band_error =
+                                        event_is_error || sse_json_error(&data).is_some();
+                                    if in_band_error {
+                                        s.st.log(&format!(
+                                            "stream error from {}: {}",
+                                            s.model,
+                                            sse_error_detail(&data)
+                                        ));
+                                        s.observation.fail(
+                                            crate::traffic::Outcome::UpstreamError,
+                                            None,
+                                        );
+                                    }
                                     s.observation.on_stream_json(&value);
                                 }
                             }

@@ -26,6 +26,8 @@ pub enum StreamError {
     /// The upstream ended or broke before `[DONE]`.
     Interrupted,
     TooLarge,
+    /// The upstream answered 200 but its first event is an error payload.
+    Provider(String),
 }
 
 /// Chat SSE that yields committed frames only; comments alone never commit.
@@ -34,6 +36,8 @@ pub struct ChatStream {
     splitter: FrameSplitter,
     pending: Vec<u8>,
     finished: bool,
+    /// True once a batch was handed to the caller: from then on it cannot be replayed.
+    emitted: bool,
     idle: Duration,
 }
 
@@ -44,6 +48,7 @@ impl ChatStream {
             splitter: FrameSplitter::new(),
             pending: Vec::new(),
             finished: false,
+            emitted: false,
             idle,
         }
     }
@@ -64,6 +69,13 @@ impl ChatStream {
                 .map_err(|_| StreamError::TooLarge)?;
             let mut out: Vec<u8> = Vec::new();
             for f in frames {
+                // Some NVIDIA NIM backends answer 200 and report the rejection as
+                // the first SSE event (`data: {"error": ...}`). Before any batch
+                // reached the caller that is a failure, not an opened stream: it
+                // must be logged, classified and left to rotation/swap.
+                if !self.emitted && let Some(payload) = sse_error_payload(&f) {
+                    return Err(StreamError::Provider(payload));
+                }
                 self.pending.extend_from_slice(&f.raw);
                 if self.pending.len() > MAX_FRAME_BYTES * 4 {
                     return Err(StreamError::TooLarge);
@@ -77,6 +89,7 @@ impl ChatStream {
                 }
             }
             if !out.is_empty() {
+                self.emitted = true;
                 return Ok(Some(Bytes::from(out)));
             }
             if self.finished {
@@ -179,6 +192,11 @@ impl Sender for ChatSender<'_> {
                         rest,
                     },
                 }),
+                Err(StreamError::Provider(payload)) => SendResult::Failure {
+                    status: sse_error_status(&payload),
+                    body: payload.into_bytes(),
+                    retry_after: None,
+                },
                 _ => SendResult::Interrupted("upstream stream interrupted before output".into()),
             };
         }
@@ -220,6 +238,102 @@ pub fn forwarded_from(headers: &axum::http::HeaderMap) -> HeaderMap {
     out
 }
 
+/// Error payload in the body of an SSE `data:` line. Besides OpenAI's
+/// `{"error": ...}` this accepts a bare `{"detail"/"message": ...}` object with
+/// no chat-completion fields (the shape FastAPI/NIM frontends use).
+pub fn sse_json_error(data: &str) -> Option<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+        return None;
+    };
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Some(data.to_string());
+    }
+    let has_chat_fields = value.get("choices").is_some() || value.get("usage").is_some();
+    let has_error_text = value
+        .get("detail")
+        .is_some_and(|detail| !detail.is_null())
+        || value
+            .get("message")
+            .is_some_and(|message| !message.is_null());
+    (has_error_text && !has_chat_fields).then(|| data.to_string())
+}
+
+/// The `data:` payload of an in-band SSE error frame, if this frame reports one.
+pub fn sse_error_payload(frame: &ov_protocol::sse::Frame) -> Option<String> {
+    let data = frame.data.as_deref()?;
+    if let Some(payload) = sse_json_error(data) {
+        return Some(payload);
+    }
+    if frame.event.as_deref() == Some("error") && !data.trim().is_empty() {
+        return Some(data.to_string());
+    }
+    None
+}
+
+/// Human sentence of an in-band SSE error payload, bounded for logs.
+pub fn sse_error_detail(payload: &str) -> String {
+    let cut = |text: &str| text.chars().take(300).collect::<String>();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return cut(payload);
+    };
+    let error = value.get("error");
+    match error {
+        Some(serde_json::Value::String(text)) => cut(text),
+        Some(serde_json::Value::Object(object)) => {
+            if let Some(text) = ["message", "detail", "type"]
+                .iter()
+                .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
+            {
+                cut(text)
+            } else {
+                cut(payload)
+            }
+        }
+        _ => ["message", "detail", "type"]
+            .iter()
+            .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+            .map(cut)
+            .unwrap_or_else(|| cut(payload)),
+    }
+}
+
+/// The HTTP status an in-band SSE error corresponds to, so the rotation
+/// taxonomy treats a rejection as a request error and a server fault as a
+/// model failure instead of mistaking the 200 for a success.
+pub fn sse_error_status(payload: &str) -> u16 {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return 400;
+    };
+    let object = value.get("error").unwrap_or(&value);
+    let code = object
+        .get("code")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| value.get("code").and_then(serde_json::Value::as_u64));
+    if let Some(code) = code && (400..=599).contains(&code) {
+        return code as u16;
+    }
+    let kind = ["type", "code"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let message = sse_error_detail(payload).to_ascii_lowercase();
+    if kind.contains("rate_limit") || message.contains("rate limit") {
+        return 429;
+    }
+    if kind.contains("not_found") || message.contains("not found") {
+        return 404;
+    }
+    if kind.contains("server_error")
+        || kind.contains("internal")
+        || kind.contains("overloaded")
+        || kind.contains("service_unavailable")
+    {
+        return 502;
+    }
+    400
+}
+
 /// SSE error event that also terminates a half-received upstream event.
 pub fn stream_error(message: &str) -> Bytes {
     let err = serde_json::json!({"error": {"message": message, "type": "upstream_error"}});
@@ -237,6 +351,40 @@ mod tests {
         assert!(s.starts_with("\n\ndata: {"));
         assert!(s.ends_with("data: [DONE]\n\n"));
         assert!(s.contains("upstream_error"));
+    }
+
+    #[test]
+    fn an_in_band_sse_error_is_recognised_before_output() {
+        let frame = |data: &str, event: Option<&str>| ov_protocol::sse::Frame {
+            raw: data.as_bytes().to_vec(),
+            event: event.map(str::to_string),
+            data: Some(data.to_string()),
+        };
+        let invalid = frame(
+            r#"{"error":{"message":"invalid request: reasoning_effort not allowed","type":"invalid_request_error"}}"#,
+            None,
+        );
+        let payload = sse_error_payload(&invalid).unwrap();
+        assert_eq!(sse_error_status(&payload), 400);
+        assert!(sse_error_detail(&payload).contains("reasoning_effort"));
+        let server = frame(
+            r#"{"error":{"message":"backend unavailable","type":"server_error"}}"#,
+            None,
+        );
+        assert_eq!(sse_error_status(&sse_error_payload(&server).unwrap()), 502);
+        let event = frame(r#"{"message":"broken"}"#, Some("error"));
+        assert!(sse_error_payload(&event).is_some());
+        let detail = frame(r#"{"detail":"invalid request"}"#, None);
+        assert!(sse_error_payload(&detail).is_some());
+        let chunk = frame(
+            r#"{"choices":[{"delta":{"content":"hi"}}],"message":"x"}"#,
+            None,
+        );
+        assert!(sse_error_payload(&chunk).is_none());
+        let normal = frame(r#"{"choices":[{"delta":{"content":"hi"}}]}"#, None);
+        assert!(sse_error_payload(&normal).is_none());
+        let done = frame("[DONE]", None);
+        assert!(sse_error_payload(&done).is_none());
     }
 
     #[test]

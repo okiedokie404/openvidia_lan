@@ -180,6 +180,13 @@ fn native_off_level(model: &str) -> Option<&'static str> {
     }
 }
 
+/// True when `apply_with` may write a native `reasoning_effort` for this model.
+/// On a swap the field injected for the old model must not survive into a
+/// target that does not speak it (several NIM models reject the field).
+pub fn sets_reasoning_effort(model: &str) -> bool {
+    native_effort(model, "high").is_some() || native_off_level(model).is_some()
+}
+
 /// Shipped per-model defaults for `thinking` and `reasoning_effort`. They follow the
 /// model the proxy actually serves, so an alias routed elsewhere gets that model's
 /// setting instead of one global switch for every model. A per-model entry wins;

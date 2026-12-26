@@ -779,6 +779,72 @@ async fn forward_inner(
                 }
             }
         }
+        // A rejection from a model reached by an earlier swap is about that
+        // model, not the request the client sent (Step timed out, Qwen refused
+        // the payload). The original request was never rejected; give the next
+        // equal-or-stronger candidate one chance, excluding both models tried.
+        if let Some(sw) = &swap && req.payload.as_ref().is_some_and(Value::is_object) {
+            let requested = sw.requested.clone();
+            let opts = model_options::load(&st.config_dir);
+            if swap::fallback_allowed(&opts, &requested, strict_header(&req)) {
+                let pool = st.pool.clone();
+                let tried: HashSet<String> =
+                    [requested.clone(), model.clone()].into_iter().collect();
+                let target = swap::pick_fallback_vision(
+                    &st.config_dir,
+                    &|m| pool.is_model_circuit_open(m) || tried.contains(m),
+                    &requested,
+                    vision_request,
+                );
+                if let Some(t) = target {
+                    let fresh = st.pool.candidates(&t);
+                    if !fresh.is_empty() {
+                        st.log(&format!("⇄ {model} rejected the request → failover to {t}"));
+                        let next_swap = Failover {
+                            requested: requested.clone(),
+                            served: t.clone(),
+                            reason: "rejection",
+                        };
+                        body = switch_model(st, &mut req, &t);
+                        eligible = fresh.iter().map(|(_, k)| k.clone()).collect();
+                        let retried = rotate_once(
+                            st,
+                            &req,
+                            &last_url,
+                            &t,
+                            &eligible,
+                            body.clone(),
+                            &forward_headers,
+                            streaming_chat,
+                            initial_probe,
+                        )
+                        .await;
+                        if let Some((opened, key, _idx)) = retried.resp {
+                            st.breaker.mark_success(&last_url);
+                            st.success.fetch_add(1, Ordering::Relaxed);
+                            if is_chat {
+                                swap::record(&st.data_dir, &next_swap);
+                            }
+                            return Ok(Forwarded {
+                                opened,
+                                claim: Claim {
+                                    pool: st.pool.clone(),
+                                    key,
+                                },
+                                model: t,
+                                provider: None,
+                                swap: Some(next_swap),
+                                permit,
+                            });
+                        }
+                        st.log(&format!(
+                            "⇄ {t} also failed after the rejection swap (HTTP {})",
+                            retried.outcome.status.unwrap_or(0)
+                        ));
+                    }
+                }
+            }
+        }
         // A rejection that reaches the client was invisible in the dashboard log:
         // after a model swap the agent only sees "invalid request", with no way
         // to tell which field the swapped-to model disliked. Log the body.
@@ -960,6 +1026,22 @@ fn record_final_model_failure(pool: &NativePool, model: &str, outcome: &Outcome)
 /// (`config.apply_model_options`, `proxy_app.py:865`) and return the new body.
 fn switch_model(st: &AppState, req: &mut Request<'_>, target: &str) -> Option<Bytes> {
     let payload = req.payload.as_mut()?;
+    let previous = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // The first model's options were applied by the handler. A native
+    // `reasoning_effort` written for it (Step, GLM, MiniMax, ...) does not
+    // belong in the payload of a generic-template target and some NIM models
+    // reject the unknown field; drop it before the target's own options apply.
+    if previous != target
+        && model_options::sets_reasoning_effort(&previous)
+        && !model_options::sets_reasoning_effort(target)
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.remove("reasoning_effort");
+    }
     payload["model"] = json!(target);
     model_options::apply(&st.config_dir, payload);
     req.raw_body = None;

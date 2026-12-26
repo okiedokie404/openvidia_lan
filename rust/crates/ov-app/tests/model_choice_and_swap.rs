@@ -764,6 +764,103 @@ async fn a_streaming_404_reaches_the_configured_fallback() {
     );
 }
 
+// Some NIM backends answer 200 and put the rejection in the first SSE event
+// (`data: {"error": ...}`). That is a failure, not an opened stream: it is
+// classified like the HTTP status it stands for, never mistaken for output.
+fn chat_stream_error(message: &str, kind: &str) -> ResponseTemplate {
+    let error = json!({"error": {"message": message, "type": kind}});
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(format!("data: {error}\n\n"))
+}
+
+#[tokio::test]
+async fn an_in_band_sse_error_is_classified_and_logged() {
+    let e = env(KIMI, None, json!([])).await;
+    mount_model(
+        &e.server,
+        KIMI,
+        chat_stream_error(
+            "invalid request: reasoning_effort is not supported",
+            "invalid_request_error",
+        ),
+    )
+    .await;
+    let (status, headers, body) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({
+            "model": KIMI, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(headers.get("x-openvidia-failover").is_none());
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("reasoning_effort"),
+        "{body}"
+    );
+    let token = std::fs::read_to_string(&e.built.token_path).unwrap();
+    let (status, health) = get_guarded(&e.built.router, "/ops/health", token.trim()).await;
+    assert_eq!(status, 200, "{health}");
+    assert!(
+        health["logs"].to_string().contains("request rejected by"),
+        "{health}"
+    );
+}
+
+// A model reached by an earlier swap can reject the payload for its own
+// reasons (Step timed out, Qwen refused the payload). The original request
+// was never rejected, so one more equal-or-stronger candidate is tried,
+// excluding both models already attempted.
+#[tokio::test]
+async fn a_rejection_after_a_swap_tries_the_next_candidate() {
+    const FIRST: &str = "mistralai/mistral-large-4-1t-a52b";
+    const SECOND: &str = "z-ai/glm-5.3-flash";
+    let opts = json!({"fallback": "on"});
+    let e = env(KIMI, Some(opts), json!([FIRST, SECOND])).await;
+    for _ in 0..3 {
+        e.built.state.pool.record_model_result(
+            KIMI,
+            ModelResult {
+                status: 410,
+                ..ModelResult::default()
+            },
+        );
+    }
+    assert!(e.built.state.pool.is_model_circuit_open(KIMI));
+    mount_model(
+        &e.server,
+        FIRST,
+        chat_stream_error("invalid request: reasoning_effort", "invalid_request_error"),
+    )
+    .await;
+    mount_model(&e.server, SECOND, chat_stream_ok(SECOND)).await;
+    let (status, headers, _) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({
+            "model": KIMI, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers
+            .get("x-openvidia-failover")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("{KIMI} -> {SECOND}; motivo=rejection")
+    );
+    assert_eq!(last_served(&e), SECOND);
+}
+
 // An image handed to a text-only model comes back as a 400 that names the
 // image, not the request. With `fallback: on` and a proven vision target the
 // proxy swaps once instead of returning the refusal.

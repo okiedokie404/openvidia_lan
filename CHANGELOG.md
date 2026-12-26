@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A rejection that NVIDIA NIM delivered in-band after HTTP 200 was mistaken
+  for a successful stream: the proxy returned 200, logged nothing, counted the
+  attempt as healthy and the agent only showed "invalid request". An SSE error
+  frame (`data: {"error": ...}` or `event: error`) before any batch reached the
+  caller is now classified like the HTTP status it stands for (400/404/429/
+  502), logged (`request rejected by <model>: <detail>`) and treated as an
+  upstream failure. A later error frame is logged as `stream error from
+  <model>: <detail>` and marks the traffic sample as `upstream_error`.
+
+- A rejection from a model reached through a swap now gets one more
+  equal-or-stronger candidate (excluding both models already tried, reason
+  `rejection`), because the original request was never rejected. The native
+  `reasoning_effort` injected by the first model's options (Step, GLM, ...) is
+  dropped when the swap target uses the generic template, so a field the
+  first model understands cannot make the target refuse the payload.
+
 - A 404 dead end after a model swap was silent: when the swapped-to model is
   not served either, or no equal-or-stronger candidate exists, the 404
   reached the agent as "invalid request" with nothing in the dashboard log

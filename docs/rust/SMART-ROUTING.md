@@ -154,6 +154,19 @@ in the order they can fire:
 | `timeout` | the read deadline expired with no first byte | equal-or-stronger fallback |
 | `not-served` | the provider answers 404 for the model | equal-or-stronger fallback |
 | `vision` | a text-only model refuses the image (400/422 naming it) | vision-proof fallback |
+| `rejection` | a model reached by an earlier swap refuses the payload (400/422) | next equal-or-stronger fallback, excluding both models tried |
+
+A rejection that arrives after HTTP 200 in the first SSE event
+(`data: {"error": ...}` or `event: error`) is classified like the HTTP status
+it stands for (400/404/429/502) instead of being treated as output, so it is
+logged, scored, and can trigger the same swap logic. An error frame after
+output started is logged as `stream error from <model>: <detail>` and marks
+the traffic sample `upstream_error`. A deterministic rejection on the model
+the client originally reached never swaps (the request itself is suspect); one
+that comes from a swap target gets the single `rejection` hop. When a swap
+changes model, a native `reasoning_effort` injected for the previous model is
+dropped before the target's options are applied, because generic-template
+targets may refuse the field.
 
 Each trigger fires once per request, honors `X-OpenVidia-Strict-Model: 1`,
 `fallback: "off"` and explicit `fallback_to` lists, and is logged to

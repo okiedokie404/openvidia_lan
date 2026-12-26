@@ -52,7 +52,8 @@ const LOG_MAX_BYTES: u64 = 1_000_000;
 pub struct Failover {
     pub requested: String,
     pub served: String,
-    /// `queue`, `circuit`, `timeout`, `rotation`, `not-served` or `vision`.
+    /// `queue`, `circuit`, `timeout`, `rotation`, `not-served`, `vision` or
+    /// `rejection` (the swapped-to model refused the payload; one more hop).
     pub reason: &'static str,
 }
 

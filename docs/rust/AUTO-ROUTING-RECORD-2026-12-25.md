@@ -304,3 +304,51 @@ target <model> not served (404) as well; no further hop` when the
 post-swap model itself 404s). The candidate pool itself is the real
 issue: models in presets/fallback lists must be re-probed; a 404 model
 sitting in the pool wastes a hop on every chain.
+## 16. Addendum: Qwen4 works; the "invalid request" was in-band (2026-12-26)
+
+The 404 hypothesis was wrong: Qwen4 works when selected directly. The log
+gave the real clue: after the timeout swap to qwen the dashboard showed only
+the `catch-all: qwen/...` start line and no `key[n] HTTP 4xx` line. The
+rotation engine logs an HTTP failure for every non-200 attempt, so the attempt
+returned HTTP 200 and its first SSE event was read. The agent showed "invalid
+request" because that first event was an in-band error payload
+(`data: {"error": ...}`), which the proxy forwarded as a successful 200 stream,
+logged nothing, counted as healthy, and OpenCode rendered as its own error.
+
+Three fixes:
+
+1. ov-app/src/upstream.rs: ChatStream checks every frame before any batch is
+   handed to the caller; an error payload (`error` key non-null, or
+   `event: error`) becomes StreamError::Provider(payload). ChatSender turns it
+   into SendResult::Failure with a status derived from the payload
+   (invalid_request -> 400, not_found -> 404, rate_limit -> 429, server_error
+   -> 502, default 400), so the rotation taxonomy, logging and swap logic see
+   it as the failure it is. In-band errors after output started are logged in
+   proxy.rs as `stream error from <model>: <detail>` and fail the traffic
+   sample.
+2. forward.rs switch_model: the first model's options were applied by the
+   handler and survived the swap. For a native-effort model (Step, GLM,
+   MiniMax, Kimi, Inkling, Super VL) `apply_with` writes `reasoning_effort`;
+   a generic-template target may refuse that field. The field is dropped when
+   swapping to a target that does not declare native effort support, then the
+   target's own options are applied. This is the most likely cause of Qwen4
+   refusing the payload after Step timed out: the direct Qwen4 request never
+   carried the field.
+3. forward.rs deterministic branch: a deterministic rejection from a model
+   reached by a swap gets one more equal-or-stronger candidate (excluding the
+   original and current model, reason `rejection`, logged
+   `⇄ <model> rejected the request → failover to <target>`), because the
+   original request was never rejected. A rejection of the original model
+   still never swaps.
+
+Tests: upstream unit test for in-band payload/status/detail; integration tests
+`an_in_band_sse_error_is_classified_and_logged` and
+`a_rejection_after_a_swap_tries_the_next_candidate`. Not yet built locally
+(no Rust toolchain on this machine); rebuild on the service host with
+`./install.sh --service`.
+
+Expected on the service machine when Qwen4 rejects after a Step timeout:
+`key[0] HTTP 400: invalid request: ...`, `request rejected by
+qwen/qwen4-35b-a3b: ...`, then either Qwen4 accepts after the reasoning_effort
+cleanup or the next candidate answers with reason `rejection` in
+`x-openvidia-failover`.
