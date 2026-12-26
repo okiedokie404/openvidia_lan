@@ -939,10 +939,10 @@ async fn forward_inner(
             if let Some((opened, key, _idx)) = retried.resp {
                 st.breaker.mark_success(&last_url);
                 st.success.fetch_add(1, Ordering::Relaxed);
-                swap = Some(next_swap);
                 if is_chat {
                     swap::record(&st.data_dir, &next_swap);
                 }
+                swap = Some(next_swap);
                 return Ok(Forwarded {
                     opened,
                     claim: Claim {
