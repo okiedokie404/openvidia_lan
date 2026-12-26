@@ -41,6 +41,9 @@ Thumbs.db
 # Local secrets — keys live in ~/.config/openvidia, never in the repo
 keys.json
 accounts.json
+control_token
+presets.json
+model_limits.json
 
 # Generated live catalog audit
 catalog-report.json
