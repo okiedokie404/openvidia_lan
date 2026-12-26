@@ -264,3 +264,84 @@ Documentation:
 - `docs/rust/LAN-AND-WEBUI-CHANGES.md` (original previous-model handoff, later expanded)
 - `docs/rust/SMART-ROUTING.md`
 - `docs/rust/FORK-3.1.0-IMPLEMENTATION-RECORD.md` (this consolidated record)
+
+---
+
+## 8. Post-3.1.0 failover hardening — 2026-12-26
+
+Commits `0079ce0` through `aaf820f`. Theme: the failover layer
+(`swap.rs`) answered the 26 December measured incident, where
+`nvidia/nemotron-3-ultra-550b-a55b` answered an account-scoped 404 on every
+key and requests died without a swap. Full narrative per change in
+`CHANGELOG.md` under `[Unreleased]`.
+
+### 8.1 Account-scoped 404 rotation skip (`5a28c89`, `8240f9e`)
+
+- `Function '<id>': Not found for account '<hash>'` is the key's account
+  declining, not the model's verdict: the rotation phase skips that key for
+  the rest of the phase without marking the key faulty or scoring the model,
+  tries the remaining keys and ends `NotServed` only when every eligible key
+  declined.
+- A 404 never opens the model circuit; the model is excluded from route
+  selection, session pins, active-model repair and swap targets for 120 s
+  (`NOT_SERVED_TTL`); a real answer clears the exclusion immediately.
+
+### 8.2 Bounded multi-hop 404 swap (`5a28c89`, `8240f9e`)
+
+- The `not-served` swap is bounded multi-hop inside one request
+  (`MAX_SWAP_HOPS = 4`): each hop excludes every model already tried and keeps
+  the originally requested model as the class floor, instead of resetting it
+  to an intermediate target.
+- Runs for streaming `/v1/messages` and `/v1/responses` before any upstream
+  model output reaches the client; the earlier `provider_fallback: false`
+  gate left the 404 unswapped there.
+
+### 8.3 Named dead ends and diagnostics (`163b511`, `8b3f46b`, `4055aef`)
+
+- A 404 dead end is no longer silent: the log names the swap target not
+  served either, or every candidate with the reason it was skipped
+  (`unavailable`, `no vision proof`, `<class> < <floor>`, or the explicit
+  `fallback_to` list). Deterministic rejections that reach the client are
+  logged too.
+- The temporary hardcoded `fallback_to` chain for nemotron-ultra added with
+  `4055aef` was the stopgap for this incident and was removed again with
+  `aaf820f`.
+
+### 8.4 Vision-proof guard on every swap (`0079ce0`, `cd79b4f`)
+
+- All swap reasons (circuit, queue, timeout, 404, rejection) refuse a target
+  without a fresh vision proof when the request carries image content; an
+  image request must never land on a text-only model sharing its class.
+- Because no text model can serve such a request at all, when no
+  equal-or-stronger model has a proof the vision path ends on the
+  best-ranked vision-proven model instead of failing; the class floor applies
+  only inside the vision-proven set. Text swaps keep the honest floor.
+- The global fallback toggle clears stale per-model `off` overrides again
+  (`cd79b4f`): one leftover `off` vetoed every swap.
+
+### 8.4 Routing-table candidates and last-resort downgrade (`aaf820f`)
+
+- Swap candidates come, in order, from explicit `fallback_to` lists, the
+  dashboard presets, the routing table (`instradamento.json` — the list the
+  user maintains of models that actually work), the preferred model and
+  fresh validations. No model id is hardcoded as a default fallback target
+  anymore.
+- A `not-served` (404) swap may downgrade to the best-ranked usable candidate
+  as a last resort — a model that does not exist for the account has no
+  meaningful quality class. `pick_fallback*` take an `allow_downgrade` flag;
+  only the 404 path passes `true`. The swap is logged as
+  `not served (404) → downgrade to <model>` (`is_weaker` decides the verb);
+  every other swap reason keeps the honest floor and answers `503`.
+- The routing layer's equal-or-stronger repair keeps `allow_downgrade:
+  false`: an automatic route choice must not become weaker in silence.
+
+### 8.5 Tests
+
+- Unit (`swap.rs`): routing entries are swap candidates with presets keeping
+  priority; downgrade only with `allow_downgrade`; the best-ranked wins, not
+  the first; unknown-class requests still never swap implicitly.
+- Integration (`model_choice_and_swap.rs`): a 404 on nemotron-ultra
+  downgrades through the routing table to a working model and answers 200
+  with `motivo=not-served`, recorded in `failover.jsonl`.
+- Rust checks were not executed on the Windows edit host (no toolchain);
+  verification happens on the build host or in CI.

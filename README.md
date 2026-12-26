@@ -21,7 +21,7 @@ OpenAI-compatible client.
 
 > **Fork notice — `okiedokie404/openvidia_lan`, version 3.1.0**
 >
-> This checkout is a feature fork of upstream OpenVidia 3.0.3. It adds the LAN/Tailscale access mode, redesigned English/Traditional Chinese dashboard, durable paced and resumable model probes, Super VL/native reasoning corrections, forced zero-argument tool protection, slow-vs-hard model health, session pinning, content-free loop diagnostics, CJK-aware compaction estimates and effective payload preview. The release commands below that point at `autcir/openvidia` download upstream artifacts; until this fork publishes its own artifacts, build and install from this checkout (on Linux see the [LAN quickstart](docs/rust/LINUX-QUICKSTART-LAN.md)).
+> This checkout is a feature fork of upstream OpenVidia 3.0.3. It adds the LAN/Tailscale access mode, redesigned English/Traditional Chinese dashboard, durable paced and resumable model probes, Super VL/native reasoning corrections, forced zero-argument tool protection, slow-vs-hard model health, session pinning, content-free loop diagnostics, CJK-aware compaction estimates and effective payload preview. The failover layer is hardened for real-world model death: account-scoped 404s no longer stop key rotation, swap candidates come from the routing table the user maintains, and a 404 may downgrade to the best usable model as a last resort. The release commands below that point at `autcir/openvidia` download upstream artifacts; until this fork publishes its own artifacts, build and install from this checkout (on Linux see the [LAN quickstart](docs/rust/LINUX-QUICKSTART-LAN.md)).
 >
 > **Fork documentation**
 >
@@ -274,16 +274,54 @@ settings, so `openvidia` on a Nemotron does not inherit Kimi's effort.
 
 ### Fallback
 
-Fallback is off by default. Turn it on in the dashboard or with
-`"fallback": "auto"` in `model_options.json`. A swap only happens for chat
-requests when the requested model is queued, has an open circuit or fails every
-key rotation. A model without a quality class is never swapped implicitly.
+Fallback is off by default. Turn it on in the dashboard or with any
+`"fallback"` value other than `"off"` in `model_options.json` (`"auto"` is
+the usual choice). A per-model entry under `per_model.<model>.fallback` wins
+over the global one, and `X-OpenVidia-Strict-Model: 1` disables swaps for one
+request.
 
-Swaps are announced in `X-OpenVidia-Served-Model` and
-`X-OpenVidia-Failover` headers, in the reply's `model` field and in
-`failover.jsonl`. `X-OpenVidia-Strict-Model: 1` disables swaps for one request.
-When no allowed target exists the proxy answers `503`; it does not silently use
-a weaker model.
+A swap happens inside the failing request, only while no model output has
+reached the client, once per failure reason:
+
+| Reason | Trigger |
+|--------|---------|
+| `circuit` | The model's circuit breaker is open (three consecutive failures). |
+| `queue` | NVIDIA returned a queue deadline (`503` with `Retry-After`). |
+| `timeout` | The read timeout expired before the first byte. |
+| `vision` | The model refused the image input of a request that carries images. |
+| `rejection` | A deterministic per-request rejection, e.g. an unsupported forced tool call. |
+| `not-served` | The provider answers 404 for the model on every eligible key. |
+
+Swap candidates come, in order, from the explicit `fallback_to` list for the
+requested model, the dashboard presets, the routing table
+(`instradamento.json` — the list the user maintains of models that actually
+work), the preferred model and fresh passing validations. No model id is
+hardcoded as a default fallback target.
+
+The quality floor: a swap never lands on a weaker model than the one the
+client asked for, and a model with no quality class is never swapped
+implicitly. The one exception is the `not-served` reason: a model that does
+not exist for the account has no meaningful quality class, so as a last
+resort that swap may downgrade to the best-ranked usable candidate and is
+logged as `downgrade to`. When no allowed target exists the proxy answers
+`503` — never a weaker model in silence.
+
+An image request must never land on a text-only model: every swap target
+needs a fresh vision proof. When no equal-or-stronger model has one, the
+vision path ends on the best-ranked vision-proven model instead of failing,
+because no text model can serve the request at all; the floor applies only
+inside the vision-proven set.
+
+The `not-served` swap is bounded multi-hop (at most four hops): each hop
+excludes every model already tried and keeps the originally requested model
+as the floor. A 404 never opens the model circuit; the model is excluded from
+routing, session pins, active-model repair and swap targets for 120 seconds,
+and a real answer clears the exclusion immediately.
+
+Swaps are announced in `X-OpenVidia-Served-Model` and `X-OpenVidia-Failover`
+headers, in the reply's `model` field and in `failover.jsonl`. A swap dead
+end is diagnosed in the log: every candidate is named with the reason it was
+skipped (`unavailable`, `no vision proof`, `<class> < <floor>`).
 
 ### Compaction
 
@@ -296,6 +334,71 @@ Configuration is optional in `~/.config/openvidia/compaction.json`. The most
 important field is `model_budgets`, because NVIDIA does not advertise the
 context window on `/v1/models`. The proxy can learn a real limit from an
 overflow rejection and stores it in `model_limits.json`.
+
+---
+
+## Fork map
+
+What this fork (`okiedokie404/openvidia_lan`) adds over upstream OpenVidia
+3.0.3. It reads the same configuration files and schemas as upstream — an
+upstream or Python installation can be taken over without re-entering keys.
+
+```text
+openvidia_lan (3.1.0 fork)
+│
+├── Access beyond localhost
+│   ├── LAN / Tailscale: the proxy binds beyond loopback and serves other
+│   │   hosts on your private network; quickstart in docs/rust/LINUX-QUICKSTART-LAN.md
+│   ├── Load guard: OPENVIDIA_MAX_IN_FLIGHT caps concurrency (429 otherwise),
+│   │   tightened automatically while the host load average is high
+│   └── systemd user service; ./install.sh --service
+│
+├── Smart routing (instradamento.json)
+│   ├── route key kind:difficulty:duration ← local classification of the
+│   │   openvidia / claude-* / gpt-* / empty aliases
+│   ├── listed order = preference order; never auto-reordered by traffic
+│   ├── session pinning: a conversation sticks to the model that served it
+│   ├── x-openvidia-route and x-openvidia-agent select/filter for one request
+│   └── every listed model dead → equal-or-stronger repair, 503 otherwise
+│
+├── Failover: swaps inside one request (hardened 26 Dec 2026)
+│   ├── reasons: circuit · queue · timeout · image refusal · rejection · 404
+│   ├── candidates: fallback_to → presets → routing table → preferred → validated
+│   ├── floor: never weaker than requested — except the 404 swap, which may
+│   │   downgrade to the best usable model as a last resort
+│   ├── vision: image requests only land on models with a fresh vision proof
+│   ├── 404: skips the key's account, not the key; model excluded 120 s;
+│   │   bounded multi-hop (≤4) before any output reaches the client
+│   └── every swap announced in headers, reply model field and failover.jsonl
+│
+├── Dashboard (English / Traditional Chinese)
+│   ├── Tested tools: fresh local evidence of streaming + forced tool call +
+│   │   tool-result round trip — evidence, not a quality ranking
+│   ├── durable probes: batch model checks, paced by RPM, resumable across
+│   │   restarts, optional daily auto-schedule with timezone
+│   ├── payload preview: the effective request fields before they are sent
+│   ├── model health: reliability, p95 TTFT, tokens/s, slow-vs-hard degradation
+│   └── loop/repetition diagnostics, CLI setup snippets, proxy lifecycle
+│
+├── Model policy
+│   ├── per-model thinking/effort, including native reasoning_effort for
+│   │   Super VL and GLM (an alias keeps the policy of the model that serves it)
+│   ├── forced zero-argument tool protection: malformed tool_choice never
+│   │   breaks a model that cannot express it
+│   └── per-model read timeouts (Kimi 180 s, NVIDIA 45 s, default 60 s)
+│
+├── Protocol
+│   ├── CJK-aware compaction estimates; cached summaries, oldest-slice only,
+│   │   background finish past the client deadline
+│   ├── learned context limits (model_limits.json) from overflow rejections
+│   └── a 200 SSE whose first event is an error is treated as the failure it is
+│
+└── Ops and identity
+    ├── daily coding bench with nightly timer; Team for Antigravity plugin
+    │   (plugins/, swarm workers + Bench/Providers/Brain side panel)
+    ├── fork identity in `openvidia-rs --version` and /api/status
+    └── docs: SMART-ROUTING, LINUX-QUICKSTART-LAN, FORK-3.1.0-IMPLEMENTATION-RECORD
+```
 
 ---
 
