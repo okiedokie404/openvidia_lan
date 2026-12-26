@@ -524,6 +524,11 @@ async fn catch_all(
         .unwrap_or_default()
         .to_string();
 
+    // The payload before `model_options::apply`: a swap resets to it so the
+    // first model's applied options never reach the swap target. Assigned
+    // below, after routing and the provider `tools: []` strip.
+    let mut options_base = None;
+
     if let Some(p) = payload.as_mut() {
         match crate::route::choose(&st, &parts.headers, Some(p)) {
             Ok(Some(chosen)) => {
@@ -549,9 +554,15 @@ async fn catch_all(
             p["model"] = json!(resolved);
             raw_body = None;
         }
+        // Provider rule, not a client error: NVIDIA NIM answers `tools: []` with
+        // "tools array cannot be empty; omit the field entirely". An empty list means
+        // the same as an absent field, so drop it (with the fields that only make
+        // sense next to it) instead of letting the provider refuse the request.
+        if strip_empty_tools(p) {
+            raw_body = None;
+        }
         // Thinking toggle (`proxy_app.py:790-795`): the dashboard setting never overrides the client.
         // Apply it after routing so a model selected here receives its own native fields.
-        let mut options_base = None;
         if p.get("model")
             .and_then(Value::as_str)
             .is_some_and(|m| !m.is_empty())
@@ -584,13 +595,6 @@ async fn catch_all(
                 }
                 None => p["stream_options"] = json!({"include_usage": true}),
             }
-            raw_body = None;
-        }
-        // Provider rule, not a client error: NVIDIA NIM answers `tools: []` with
-        // "tools array cannot be empty; omit the field entirely". An empty list means
-        // the same as an absent field, so drop it (with the fields that only make
-        // sense next to it) instead of letting the provider refuse the request.
-        if strip_empty_tools(p) {
             raw_body = None;
         }
     }
