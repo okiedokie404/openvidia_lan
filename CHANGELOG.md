@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An account-scoped NVIDIA NIM 404 (`Function '<id>': Not found for
+  account '<hash>'`) stopped key rotation on the first key, failed the request
+  and marked the model as not served even though another key's account may
+  serve the same function. The rotation phase now skips an account-scoped 404
+  key for the rest of that phase without marking the key faulty or scoring the
+  model, tries the remaining keys, and ends `NotServed` only when every eligible
+  key declined. A 404 never opens the model circuit; the model is excluded from
+  route selection, session pins, active-model repair and swap targets for 120
+  seconds while a real answer clears the exclusion immediately.
+
+- The 404 (`not-served`) swap is now bounded multi-hop inside the same request:
+  each hop excludes every model already tried and keeps the originally requested
+  model as the class floor instead of resetting it to an intermediate target. It
+  also runs for streaming `/v1/messages` and `/v1/responses` requests before any
+  upstream model output reaches the client, where the earlier
+  `provider_fallback: false` gate left the 404 unswapped.
+
 - A rejection that NVIDIA NIM delivered in-band after HTTP 200 was mistaken
   for a successful stream: the proxy returned 200, logged nothing, counted the
   attempt as healthy and the agent only showed "invalid request". An SSE error

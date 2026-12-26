@@ -35,6 +35,9 @@ use crate::swap::{self, Failover};
 use crate::upstream::{ChatSender, Opened, OpenedBody, forwarded_from};
 
 pub const MAX_ROTATE_ATTEMPTS: usize = 5;
+/// Upper bound on in-request model swap hops when every swap target is not
+/// served either (404). Each hop excludes every model already tried.
+pub const MAX_SWAP_HOPS: usize = 4;
 pub const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 pub const MIN_LIVE_FRACTION: f64 = 0.05;
 pub const QUEUE_RETRY_AFTER_S: u64 = 15;
@@ -487,7 +490,7 @@ async fn forward_inner(
             let pool = st.pool.clone();
             let target = swap::pick_fallback_vision(
                 &st.config_dir,
-                &|m| pool.is_model_circuit_open(m),
+                &|m| pool.is_model_unavailable(m),
                 &model,
                 vision_request,
             );
@@ -566,7 +569,7 @@ async fn forward_inner(
                 let pool = st.pool.clone();
                 swap::pick_fallback_vision(
                     &st.config_dir,
-                    &|m| pool.is_model_circuit_open(m),
+                    &|m| pool.is_model_unavailable(m),
                     &model,
                     vision_request,
                 )
@@ -616,7 +619,7 @@ async fn forward_inner(
                 let pool = st.pool.clone();
                 swap::pick_fallback_vision(
                     &st.config_dir,
-                    &|m| pool.is_model_circuit_open(m),
+                    &|m| pool.is_model_unavailable(m),
                     &model,
                     vision_request,
                 )
@@ -730,7 +733,7 @@ async fn forward_inner(
                 let pool = st.pool.clone();
                 swap::pick_fallback_vision(
                     &st.config_dir,
-                    &|m| pool.is_model_circuit_open(m),
+                    &|m| pool.is_model_unavailable(m),
                     &model,
                     true,
                 )
@@ -792,7 +795,7 @@ async fn forward_inner(
                     [requested.clone(), model.clone()].into_iter().collect();
                 let target = swap::pick_fallback_vision(
                     &st.config_dir,
-                    &|m| pool.is_model_circuit_open(m) || tried.contains(m),
+                    &|m| pool.is_model_unavailable(m) || tried.contains(m),
                     &requested,
                     vision_request,
                 );
@@ -864,71 +867,100 @@ async fn forward_inner(
             deferred: false,
         });
     }
-    // A 404 leaves the request valid and only says this provider does not serve the
-    // model: the configured fallback is exactly the answer to that, so swap to it and
-    // try once more before returning the 404 to the client (13 Dec: 15.9k 404 in one
-    // hour while `stepfun-ai/step-5-preview`, the configured target, was healthy).
-    let mut not_served_swapped = false;
-    if outcome.class == Some(FailureClassTag::NotServed) && req.provider_fallback {
-        // Safe for streaming chat too: nothing has reached the client before the
-        // upstream opens (only the protocol shims pre-write events, and they set
-        // `provider_fallback: false` for streaming themselves).
+    let mut not_served_hops = 0usize;
+    let mut not_served_requested: Option<String> = None;
+    if outcome.class == Some(FailureClassTag::NotServed) {
+        // The engine already tried every eligible key for this model. Remember the
+        // 404 for routing/pins/swap targets, but never as a circuit strike.
+        if !model.is_empty() {
+            st.pool.mark_model_not_served(&model);
+        }
+        // The floor stays the model the client originally reached by this swap
+        // chain (`swap.requested`), not an intermediate target that turned out
+        // not to be served either.
+        let requested = swap
+            .as_ref()
+            .map_or_else(|| model.clone(), |s| s.requested.clone());
+        not_served_requested = Some(requested.clone());
         let opts = model_options::load(&st.config_dir);
-        let target = if swap::fallback_allowed(&opts, &model, strict_header(&req)) {
+        let allowed = swap::fallback_allowed(&opts, &requested, strict_header(&req));
+        let mut tried: HashSet<String> = HashSet::new();
+        tried.insert(requested.clone());
+        tried.insert(model.clone());
+        while allowed
+            && not_served_hops < MAX_SWAP_HOPS
+            && outcome.class == Some(FailureClassTag::NotServed)
+            && req.payload.as_ref().is_some_and(Value::is_object)
+        {
             let pool = st.pool.clone();
-            swap::pick_fallback_vision(
+            let Some(t) = swap::pick_fallback_vision(
                 &st.config_dir,
-                &|m| pool.is_model_circuit_open(m),
-                &model,
+                &|m| pool.is_model_unavailable(m) || tried.contains(m),
+                &requested,
                 vision_request,
-            )
-        } else {
-            None
-        };
-        if let Some(t) = target {
+            ) else {
+                break;
+            };
+            if tried.contains(&t) {
+                break;
+            }
+            tried.insert(t.clone());
             let fresh = st.pool.candidates(&t);
-            if !fresh.is_empty() && req.payload.as_ref().is_some_and(Value::is_object) {
-                st.log(&format!("⇄ {model} not served (404) → failover to {t}"));
-                let sw = Failover {
-                    requested: model.clone(),
-                    served: t.clone(),
-                    reason: "not-served",
-                };
-                body = switch_model(st, &mut req, &t);
-                model = t;
-                eligible = fresh.iter().map(|(_, k)| k.clone()).collect();
-                let retried = rotate_once(
-                    st,
-                    &req,
-                    &last_url,
-                    &model,
-                    &eligible,
-                    body.clone(),
-                    &forward_headers,
-                    streaming_chat,
-                    initial_probe,
-                )
-                .await;
-                if let Some((opened, key, _idx)) = retried.resp {
-                    st.breaker.mark_success(&last_url);
-                    st.success.fetch_add(1, Ordering::Relaxed);
-                    if is_chat {
-                        swap::record(&st.data_dir, &sw);
-                    }
-                    return Ok(Forwarded {
-                        opened,
-                        claim: Claim {
-                            pool: st.pool.clone(),
-                            key,
-                        },
-                        model,
-                        provider: None,
-                        swap: Some(sw),
-                        permit,
-                    });
+            if fresh.is_empty() {
+                st.log(&format!(
+                    "⇄ {t} has no usable key pool; trying the next fallback"
+                ));
+                continue;
+            }
+            st.log(&format!(
+                "⇄ {model} not served (404) → failover to {t}"
+            ));
+            let next_swap = Failover {
+                requested: requested.clone(),
+                served: t.clone(),
+                reason: "not-served",
+            };
+            body = switch_model(st, &mut req, &t);
+            model = t;
+            eligible = fresh.iter().map(|(_, k)| k.clone()).collect();
+            let retried = rotate_once(
+                st,
+                &req,
+                &last_url,
+                &model,
+                &eligible,
+                body.clone(),
+                &forward_headers,
+                streaming_chat,
+                initial_probe,
+            )
+            .await;
+            not_served_hops += 1;
+            if let Some((opened, key, _idx)) = retried.resp {
+                st.breaker.mark_success(&last_url);
+                st.success.fetch_add(1, Ordering::Relaxed);
+                swap = Some(next_swap);
+                if is_chat {
+                    swap::record(&st.data_dir, &next_swap);
                 }
-                outcome = retried.outcome;
-                not_served_swapped = true;
+                return Ok(Forwarded {
+                    opened,
+                    claim: Claim {
+                        pool: st.pool.clone(),
+                        key,
+                    },
+                    model,
+                    provider: None,
+                    swap,
+                    permit,
+                });
+            }
+            outcome = retried.outcome;
+            if let Some(s) = outcome.status.filter(|s| *s != 0) {
+                last_status = s;
+            }
+            if outcome.class == Some(FailureClassTag::NotServed) && !model.is_empty() {
+                st.pool.mark_model_not_served(&model);
             }
         }
     }
@@ -944,20 +976,42 @@ async fn forward_inner(
         f.permit = permit.take();
         return Ok(f);
     }
-    if outcome.class == Some(FailureClassTag::NotServed) && !not_served_swapped {
-        let opts = model_options::load(&st.config_dir);
-        let why = if !swap::fallback_allowed(&opts, &model, strict_header(&req)) {
-            "fallback off".to_string()
+    if outcome.class == Some(FailureClassTag::Deterministic) {
+        // The 404 swap reached a model that rejected the payload: name the model
+        // and the body instead of returning an unattributed "invalid request".
+        let detail: String = outcome.body.chars().take(200).collect();
+        let why = if detail.is_empty() {
+            format!("status {last_status}")
         } else {
-            "no preset or passing model of an equal or stronger class".to_string()
+            detail
         };
-        st.log(&format!(
-            "⇄ {model} not served (404) without a swap: {why}"
-        ));
-    } else if outcome.class == Some(FailureClassTag::NotServed) {
-        st.log(&format!(
-            "⇄ swap target {model} not served (404) as well; no further hop"
-        ));
+        st.log(&format!("request rejected by {model}: {why}"));
+        return Err(Failure {
+            status: if last_status == 0 { 400 } else { last_status },
+            body: json!({"error": error_message(&outcome, "request rejected"), "last_upstream_status": last_status}),
+            retry_after: None,
+            deferred: false,
+        });
+    }
+    if outcome.class == Some(FailureClassTag::NotServed) {
+        let opts = model_options::load(&st.config_dir);
+        let requested = not_served_requested.as_deref().unwrap_or(&model);
+        let why = if !swap::fallback_allowed(&opts, requested, strict_header(&req)) {
+            "fallback off".to_string()
+        } else if not_served_hops == 0 {
+            "no preset or passing model of an equal or stronger class".to_string()
+        } else {
+            format!("no further equal-or-stronger fallback after {not_served_hops} hop(s)")
+        };
+        if not_served_hops == 0 {
+            st.log(&format!(
+                "⇄ {model} not served (404) without a swap: {why}"
+            ));
+        } else {
+            st.log(&format!(
+                "⇄ swap target {model} not served (404) as well; {why}"
+            ));
+        }
     }
     if outcome.class == Some(FailureClassTag::QueueTimeout) {
         return Err(Failure {

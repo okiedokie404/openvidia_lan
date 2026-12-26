@@ -352,3 +352,81 @@ Expected on the service machine when Qwen4 rejects after a Step timeout:
 qwen/qwen4-35b-a3b: ...`, then either Qwen4 accepts after the reasoning_effort
 cleanup or the next candidate answers with reason `rejection` in
 `x-openvidia-failover`.
+
+## 17. Addendum: account-scoped 404 and bounded 404 swap (2026-12-26)
+
+The remaining live 404 was:
+
+```
+upstream 404: Function '8c5526a6-7ce6-4d65-b5d6-62c72144cf15': Not found for account 'SV2rVST_9wevV3XrdYAj-OE6H7XgFgiWVfbQPcGKavM'
+```
+
+The function id is `nvidia/nemotron-3-ultra-550b-a55b`. This is an
+account-scoped NVIDIA NIM 404: the function is not enabled for that key's
+account, so another key may serve it, and the model circuit must not treat it
+as a model fault. Previous behaviour had four gaps:
+
+1. `taxonomy::classify(404)` mapped every 404 to `NotServed`, and
+   `engine::rotation_phase` stopped the phase immediately on a deterministic
+   status. An account-scoped 404 therefore stopped on the first key, never
+   tried the other keys, and reached the swap path as if the model itself were
+   gone.
+2. The 404 swap was gated on `req.provider_fallback`, which the streaming
+   `/v1/messages`, `/v1/responses` and Cloud Code shims set to `false`. A
+   streaming 404 never swapped even though no upstream output had reached the
+   client.
+3. The 404 swap did only one hop and used the current target as the next
+   class floor, so a second not-served target either ended the request or
+   lost the original model's level. Repeating a previously failed target was
+   possible.
+4. A 404 never opens the model circuit and was not remembered anywhere else,
+   so route selection, session pins, active-model repair and `swap.rs`
+   `PREFERRED` could select the same dead model again on the next request.
+
+Fixes:
+
+- `ov-rotation/src/taxonomy.rs`: added `is_account_not_found` (case-insensitive
+  `not found for account`). `classify(404)` stays `NotServed` so 404s still
+  never open a circuit or cool a key.
+- `ov-rotation/src/engine.rs`: `rotation_phase` records account-scoped 404 keys
+  in a phase-local skip set, logs `not served for this account; trying the next
+  key`, and continues to the next eligible key without `mark_key_failed` or
+  `record_model_result`. When every eligible key declines, the outcome remains
+  `status = 404` / `class = NotServed` for the swap; subsequent passes skip the
+  same keys.
+- `ov-app/src/pool.rs`: added a 120-second `not_served` exclusion (cleared by
+  any successful model result) and `is_model_unavailable = circuit open ||
+  not served`. A 404 still never trips the circuit; route selection, session
+  pins and every swap target picker use the broader unavailable check.
+- `ov-app/src/forward.rs`: the `not-served` swap no longer checks
+  `req.provider_fallback` (the later external-provider fallback keeps its own
+  gate), runs up to `MAX_SWAP_HOPS = 4` hops inside the same request, excludes
+  every model already tried and keeps the original `swap.requested` as the
+  class floor. Every not-served model is marked in the pool. A deterministic
+  rejection from a swapped-to target is logged and returned as before.
+- `ov-app/src/route.rs`: `has_proof` uses the broader unavailable check so a
+  recently not-served model is skipped in favour of the next proven route
+  entry or equal-or-stronger fallback.
+- `ov-app/src/activemodel.rs`: automatic-mode active-model repair treats a
+  not-served model as unavailable. Fixed mode still never rewrites the active
+  model behind the dashboard.
+
+Tests added/updated:
+
+- `taxonomy` unit test for account-scoped 404 recognition and non-scoring.
+- `ov-rotation` engine tests: account-scoped 404 rotates to the next key
+  without scoring or cooling; every key declining ends `NotServed`.
+- `ov-app` pool test: not-served exclusion expires and is cleared by a
+  successful answer without opening the circuit.
+- Integration tests: streaming `/v1/messages` and `/v1/responses` 404 swap;
+  account-scoped 404 rotates across keys; account-scoped 404 on every key
+  swaps models; multi-hop 404 swap tries each configured target once and ends
+  on the first healthy one; automatic routing skips a model just marked not
+  served. The rejection-after-swap test now pins `fallback_to` explicitly so
+  defaults cannot route it elsewhere.
+
+Not built locally (no Rust toolchain on this machine). Rebuild on the service
+host with `./install.sh --service`, then verify an account-scoped 404 log line
+contains `not served for this account; trying the next key` and, when all keys
+decline, `⇄ ... not served (404) → failover to ...` followed by
+`x-openvidia-failover` with `motivo=not-served`.

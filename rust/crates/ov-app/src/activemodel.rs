@@ -58,7 +58,7 @@ pub async fn repair_once(st: &Arc<AppState>, fetch_live: bool) -> Option<String>
     let active = st.default_model();
     let pool = st.pool.clone();
     let new = replacement(&st.config_dir, &active, live.as_deref(), &|m| {
-        pool.is_model_circuit_open(m)
+        pool.is_model_unavailable(m)
     })?;
     if let Ok(mut a) = st.active_model.lock() {
         *a = new.clone();

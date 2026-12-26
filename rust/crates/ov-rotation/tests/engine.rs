@@ -218,6 +218,35 @@ async fn not_served_and_rejected_do_not_open_the_circuit() {
     }
 }
 
+/// An account-scoped 404 (`Function '<id>': Not found for account '<hash>'`) is
+/// not a verdict on the model: another key may belong to an account that has the
+/// function. The phase tries the next key without scoring the model or cooling
+/// the key. Only when every key declines does it end as NotServed for the swap.
+#[tokio::test(start_paused = true)]
+async fn an_account_scoped_404_rotates_keys_without_scoring() {
+    const BODY: &str = r#"{"detail":"Function '8c5526a6-7ce6-4d65-b5d6-62c72144cf15': Not found for account 'SV2rVST_9wevV3XrdYAj-OE6H7XgFgiWVfbQPcGKavM'"}"#;
+    let p = pool(3);
+    let r = run(&p, vec![fail(404, BODY), SendResult::Success("ok")]).await;
+    assert_eq!(r.resp.map(|x| x.1), Some("k1".to_string()));
+    assert!(p.model_results.lock().unwrap().iter().all(|m| m.ok));
+    assert!(p.failed.lock().unwrap().is_empty());
+    assert_eq!(*p.rotations.lock().unwrap(), 1);
+    assert_eq!(*p.in_flight.lock().unwrap(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_scoped_404_on_every_key_ends_not_served() {
+    const BODY: &str = r#"Function '8c5526a6-7ce6-4d65-b5d6-62c72144cf15': Not found for account 'SV2rVST_9wevV3XrdYAj-OE6H7XgFgiWVfbQPcGKavM'"#;
+    let p = pool(2);
+    let r = run(&p, vec![fail(404, BODY), fail(404, BODY)]).await;
+    assert!(r.resp.is_none());
+    assert_eq!(r.outcome.status, Some(404));
+    assert_eq!(r.outcome.class, Some(FailureClassTag::NotServed));
+    assert!(p.model_results.lock().unwrap().is_empty());
+    assert!(p.failed.lock().unwrap().is_empty());
+    assert_eq!(*p.in_flight.lock().unwrap(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn gateway_failure_scores_the_model_but_not_the_key() {
     let p = pool(2);

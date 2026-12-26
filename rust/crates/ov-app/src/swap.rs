@@ -562,7 +562,8 @@ mod tests {
 
     // failover.py:158-165 — the preferred model wins among passed validations.
     #[test]
-    fn preferred_validated_model_wins() {        let o = opts();
+    fn preferred_validated_model_wins() {
+        let o = opts();
         let passed = vec![
             "stepfun-ai/step-5-preview".to_string(),
             PREFERRED.to_string(),

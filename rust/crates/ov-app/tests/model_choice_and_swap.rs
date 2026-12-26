@@ -13,13 +13,14 @@ use ov_app::app::{Built, build_with};
 use ov_rotation::engine::{KeyPool, ModelResult};
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const DEAD: &str = "deepseek-ai/deepseek-v4-flash";
 const ALIVE: &str = "thinkingmachines/inkling-2-small";
 const LIGHTNING: &str = "nvidia/nemotron-3.5-lightning-30b-a3b";
 const KIMI: &str = "moonshotai/kimi-k3.1-pro";
+const ACCOUNT_404_BODY: &str = r#"{"detail":"Function '8c5526a6-7ce6-4d65-b5d6-62c72144cf15': Not found for account 'SV2rVST_9wevV3XrdYAj-OE6H7XgFgiWVfbQPcGKavM'"}"#;
 
 struct Env {
     _dir: tempfile::TempDir,
@@ -57,10 +58,29 @@ async fn env_full_with(
     routing: Option<Value>,
     selection_mode: Option<&str>,
 ) -> Env {
+    env_full_keys(
+        active,
+        options,
+        presets,
+        routing,
+        selection_mode,
+        r#"["nvapi-test-key-1"]"#,
+    )
+    .await
+}
+
+async fn env_full_keys(
+    active: &str,
+    options: Option<Value>,
+    presets: Value,
+    routing: Option<Value>,
+    selection_mode: Option<&str>,
+    keys: &str,
+) -> Env {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("keys.json"), r#"["nvapi-test-key-1"]"#).unwrap();
+    std::fs::write(dir.path().join("keys.json"), keys).unwrap();
     std::fs::write(dir.path().join("active_model"), active).unwrap();
     std::fs::write(dir.path().join("presets.json"), presets.to_string()).unwrap();
     std::fs::write(
@@ -113,6 +133,21 @@ async fn post(app: &Router, uri: &str, body: Value) -> (u16, axum::http::HeaderM
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, headers, value)
+}
+
+async fn post_text(app: &Router, uri: &str, body: Value) -> (u16, axum::http::HeaderMap, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("host", "localhost:1919")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn mount_model(server: &MockServer, model: &str, template: ResponseTemplate) {
@@ -729,6 +764,10 @@ fn chat_stream_ok(model: &str) -> ResponseTemplate {
         ))
 }
 
+fn failover_log(e: &Env) -> String {
+    std::fs::read_to_string(e.data_path.join("failover.jsonl")).unwrap_or_default()
+}
+
 #[tokio::test]
 async fn a_streaming_404_reaches_the_configured_fallback() {
     const TARGET: &str = "stepfun-ai/step-5-preview";
@@ -762,6 +801,263 @@ async fn a_streaming_404_reaches_the_configured_fallback() {
             .unwrap(),
         format!("{KIMI} -> {TARGET}; motivo=not-served")
     );
+}
+
+// Protocol shims pre-write their opening event and set `provider_fallback:
+// false` for streaming, but before the upstream opens they have not sent any
+// model output. A 404 at that point still swaps inside the same request.
+#[tokio::test]
+async fn a_streaming_messages_404_swaps_before_any_output() {
+    const TARGET: &str = "stepfun-ai/step-5-preview";
+    let opts = json!({
+        "fallback": "on",
+        "per_model": {KIMI: {"fallback_to": [TARGET]}},
+    });
+    let e = env(KIMI, Some(opts), json!([KIMI])).await;
+    mount_model(
+        &e.server,
+        KIMI,
+        ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY),
+    )
+    .await;
+    mount_model(&e.server, TARGET, chat_stream_ok(TARGET)).await;
+    let (status, _, body) = post_text(
+        &e.built.router,
+        "/v1/messages",
+        json!({
+            "model": KIMI, "max_tokens": 16, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("hello"), "{body}");
+    assert!(body.contains("message_stop"), "{body}");
+    let log = failover_log(&e);
+    assert!(log.contains(KIMI) && log.contains(TARGET), "{log}");
+    assert!(log.contains("not-served"), "{log}");
+}
+
+#[tokio::test]
+async fn a_streaming_responses_404_swaps_before_any_output() {
+    const TARGET: &str = "stepfun-ai/step-5-preview";
+    let opts = json!({
+        "fallback": "on",
+        "per_model": {KIMI: {"fallback_to": [TARGET]}},
+    });
+    let e = env(KIMI, Some(opts), json!([KIMI])).await;
+    mount_model(
+        &e.server,
+        KIMI,
+        ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY),
+    )
+    .await;
+    mount_model(&e.server, TARGET, chat_stream_ok(TARGET)).await;
+    let (status, _, body) = post_text(
+        &e.built.router,
+        "/v1/responses",
+        json!({"model": KIMI, "input": "hi", "stream": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("hello"), "{body}");
+    assert!(body.contains("response.completed"), "{body}");
+    let log = failover_log(&e);
+    assert!(log.contains(KIMI) && log.contains(TARGET), "{log}");
+    assert!(log.contains("not-served"), "{log}");
+}
+
+// An account-scoped 404 is not the model's verdict: another key may belong to
+// an account that has the function. The phase tries the next key without a
+// model swap, scoring the model or cooling the key.
+#[tokio::test]
+async fn an_account_scoped_404_rotates_to_the_next_key() {
+    let e = env_full_keys(
+        KIMI,
+        None,
+        json!([KIMI]),
+        None,
+        None,
+        r#"["nvapi-test-key-1","nvapi-test-key-2"]"#,
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({"model": KIMI})))
+        .and(header("authorization", "Bearer nvapi-test-key-1"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({"model": KIMI})))
+        .and(header("authorization", "Bearer nvapi-test-key-2"))
+        .respond_with(chat_ok(KIMI))
+        .mount(&e.server)
+        .await;
+    let (status, headers, body) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({"model": KIMI, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(headers.get("x-openvidia-failover").is_none());
+    assert_eq!(
+        e.server.received_requests().await.unwrap_or_default().len(),
+        2
+    );
+    let token = std::fs::read_to_string(&e.built.token_path).unwrap();
+    let (status, health) = get_guarded(&e.built.router, "/ops/health", token.trim()).await;
+    assert_eq!(status, 200, "{health}");
+    assert!(
+        health["logs"]
+            .to_string()
+            .contains("not served for this account"),
+        "{health}"
+    );
+}
+
+// When every eligible key declines the model for its account, the phase ends
+// NotServed and the same request swaps to an equal-or-stronger fallback.
+#[tokio::test]
+async fn an_account_scoped_404_on_every_key_swaps_models() {
+    const TARGET: &str = "stepfun-ai/step-5-preview";
+    let opts = json!({
+        "fallback": "on",
+        "per_model": {KIMI: {"fallback_to": [TARGET]}},
+    });
+    let e = env_full_keys(
+        KIMI,
+        Some(opts),
+        json!([KIMI]),
+        None,
+        None,
+        r#"["nvapi-test-key-1","nvapi-test-key-2"]"#,
+    )
+    .await;
+    mount_model(
+        &e.server,
+        KIMI,
+        ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY),
+    )
+    .await;
+    mount_model(&e.server, TARGET, chat_ok(TARGET)).await;
+    let (status, headers, body) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({"model": KIMI, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        headers
+            .get("x-openvidia-failover")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("{KIMI} -> {TARGET}; motivo=not-served")
+    );
+    assert_eq!(
+        e.server.received_requests().await.unwrap_or_default().len(),
+        3
+    );
+}
+
+// The not-served swap is bounded multi-hop: each 404 target is excluded from
+// the next pick and the chain keeps trying the configured equal-or-stronger
+// candidates in order until one answers.
+#[tokio::test]
+async fn a_404_swap_tries_the_next_candidate_without_repeating() {
+    const FIRST: &str = "mistralai/mistral-large-4";
+    const SECOND: &str = "moonshotai/kimi-k3.2";
+    let opts = json!({
+        "fallback": "on",
+        "per_model": {KIMI: {"fallback_to": [FIRST, SECOND]}},
+    });
+    let e = env(KIMI, Some(opts), json!([KIMI])).await;
+    mount_model(
+        &e.server,
+        KIMI,
+        ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY),
+    )
+    .await;
+    mount_model(
+        &e.server,
+        FIRST,
+        ResponseTemplate::new(404).set_body_string("404 page not found"),
+    )
+    .await;
+    mount_model(&e.server, SECOND, chat_ok(SECOND)).await;
+    let (status, headers, body) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({"model": KIMI, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        headers
+            .get("x-openvidia-served-model")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        SECOND
+    );
+    assert_eq!(
+        headers
+            .get("x-openvidia-failover")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("{KIMI} -> {SECOND}; motivo=not-served")
+    );
+    let requests = e.server.received_requests().await.unwrap_or_default();
+    let models: Vec<String> = requests
+        .iter()
+        .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+        .filter_map(|v| v["model"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(models, vec![KIMI, FIRST, SECOND]);
+    let log = failover_log(&e);
+    assert!(log.contains(KIMI) && log.contains(SECOND), "{log}");
+    assert!(log.contains("not-served"), "{log}");
+}
+
+// A model that just answered 404 is skipped by automatic routing for the
+// short not-served window instead of being selected again on the next request.
+#[tokio::test]
+async fn routing_skips_a_model_that_just_answered_404() {
+    let routing = json!({"rotte": {"code:medium:short": [
+        {"agente": "", "modello": KIMI},
+        {"agente": "", "modello": ALIVE}
+    ]}});
+    let e = env_with_routing(routing).await;
+    e.built.state.pool.mark_model_not_served(KIMI);
+    mount_model(&e.server, ALIVE, chat_ok(ALIVE)).await;
+    let (status, headers, body) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({
+            "model": "openvidia",
+            "tools": [{"type": "function", "function": {"name": "read_file"}}],
+            "messages": [{"role": "user", "content": "Fix this bug"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        headers
+            .get("x-openvidia-served-model")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        ALIVE
+    );
+    let requests = e.server.received_requests().await.unwrap_or_default();
+    assert_eq!(requests.len(), 1);
+    let payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(payload["model"], json!(ALIVE));
 }
 
 // Some NIM backends answer 200 and put the rejection in the first SSE event
@@ -821,7 +1117,10 @@ async fn an_in_band_sse_error_is_classified_and_logged() {
 async fn a_rejection_after_a_swap_tries_the_next_candidate() {
     const FIRST: &str = "mistralai/mistral-large-4-1t-a52b";
     const SECOND: &str = "z-ai/glm-5.3-flash";
-    let opts = json!({"fallback": "on"});
+    let opts = json!({
+        "fallback": "on",
+        "per_model": {KIMI: {"fallback_to": [FIRST, SECOND]}},
+    });
     let e = env(KIMI, Some(opts), json!([FIRST, SECOND])).await;
     for _ in 0..3 {
         e.built.state.pool.record_model_result(

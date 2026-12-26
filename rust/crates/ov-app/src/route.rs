@@ -364,7 +364,7 @@ fn pinned_model(st: &AppState, key: &str) -> Option<String> {
     let Some((model, _)) = pins.get(key).cloned() else {
         return None;
     };
-    if st.pool.is_model_circuit_open(&model) {
+    if st.pool.is_model_unavailable(&model) {
         pins.remove(key);
         return None;
     }
@@ -438,7 +438,7 @@ pub fn choose(
     let Some(key) = explicit.or(automatic) else {
         if let Some(pin_key) = &pin_key {
             let model = st.default_model();
-            if !model.is_empty() && !st.pool.is_model_circuit_open(&model) {
+            if !model.is_empty() && !st.pool.is_model_unavailable(&model) {
                 pin_model(st, pin_key, &model);
                 return Ok(Some(model));
             }
@@ -468,14 +468,17 @@ pub fn choose(
     let equal_or_stronger = |requested: &str| {
         crate::swap::pick_fallback_vision(
             &config_dir,
-            &|m| pool.is_model_circuit_open(m),
+            &|m| pool.is_model_unavailable(m),
             requested,
             vision,
         )
     };
     let rules = Rules {
-        // Proof of capability is not stored yet: a model counts as usable while its circuit is closed.
-        has_proof: &|m| !st.pool.is_model_circuit_open(m),
+        // Proof of capability is not stored yet: a model counts as usable while its
+        // circuit is closed and it has not just answered 404 (`not_served` is not a
+        // circuit strike, only a short routing exclusion so a dead model is not
+        // selected over and over).
+        has_proof: &|m| !st.pool.is_model_unavailable(m),
         // The route file order is the preference order (for example GLM stays the
         // primary app-development model even when another model has a lower TTFT).
         order: &|models| models,

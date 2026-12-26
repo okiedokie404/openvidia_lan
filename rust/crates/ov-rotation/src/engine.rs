@@ -13,7 +13,9 @@ use std::time::Duration;
 use ov_http::upstream_utils::{is_queue_timeout, is_resource_exhausted};
 use tokio::time::{Instant, sleep};
 
-use crate::taxonomy::{FailureClass, MAX_EXHAUSTED_WAITS, MAX_NETWORK_ERRORS, classify};
+use crate::taxonomy::{
+    FailureClass, MAX_EXHAUSTED_WAITS, MAX_NETWORK_ERRORS, classify, is_account_not_found,
+};
 
 pub const PASSES: usize = 3;
 pub const PASS_PAUSE: Duration = Duration::from_secs(1);
@@ -194,6 +196,9 @@ pub async fn rotation_phase<P: KeyPool, S: Sender>(
     let mut exhausted_waits = 0u32;
     let mut network_errors = 0u32;
     let mut last_key: Option<String> = None;
+    // Keys that answered an account-scoped 404 for this model. They are skipped
+    // for the rest of the phase: another key (another account) may serve it.
+    let mut account_not_found: HashSet<String> = HashSet::new();
     let mut outcome = Outcome::default();
     macro_rules! stop {
         () => {
@@ -204,11 +209,20 @@ pub async fn rotation_phase<P: KeyPool, S: Sender>(
         };
     }
     'passes: for pass in 0..PASSES {
+        if !account_not_found.is_empty()
+            && !pool
+                .candidates(model)
+                .iter()
+                .any(|(_, k)| eligible.contains(k) && !account_not_found.contains(k))
+        {
+            // Every eligible key declined this model for its account.
+            stop!();
+        }
         if pass > 0 {
             sleep(PASS_PAUSE).await;
         }
         for (idx, key) in pool.candidates(model) {
-            if !eligible.contains(&key) {
+            if !eligible.contains(&key) || account_not_found.contains(&key) {
                 continue;
             }
             if attempts >= cfg.max_attempts {
@@ -435,9 +449,22 @@ pub async fn rotation_phase<P: KeyPool, S: Sender>(
 
             if class.is_deterministic() {
                 // A 404 says the provider does not serve the model now: the request itself
-                // is fine, so `forward` may still reach the configured fallback. Any other
-                // rejection is about the request and ends here.
+                // is fine, so `forward` may still reach the configured fallback. An
+                // account-scoped 404 is not even the model's verdict: another key may
+                // belong to an account that has the function, so try the next key first.
                 let not_served = class == FailureClass::NotServed;
+                if not_served && is_account_not_found(&body_bytes) {
+                    pool.log(&format!(
+                        "{head} key[{idx}] HTTP {status} not served for this account; trying the next key"
+                    ));
+                    account_not_found.insert(key.clone());
+                    outcome = Outcome {
+                        status: Some(status),
+                        body: lossy(&body_bytes),
+                        class: Some(FailureClassTag::NotServed),
+                    };
+                    continue;
+                }
                 let line = if not_served {
                     format!("{head} HTTP {status} not served — no key to rotate to")
                 } else {

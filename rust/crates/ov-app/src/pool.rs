@@ -25,6 +25,11 @@ pub const POOL_429_DISTINCT_KEYS: usize = 3;
 pub const POOL_THROTTLE_PAUSE: Duration = Duration::from_secs(15);
 pub const CIRCUIT_OPEN_AFTER: u32 = 3;
 pub const CIRCUIT_RESET_AFTER: Duration = Duration::from_secs(120);
+/// How long a model that just answered 404 is kept out of route selection,
+/// session pins and swap targets. A 404 does not trip the model circuit; this
+/// short exclusion only stops a request from landing on the same unrouted
+/// model over and over while still letting a transient absence recover.
+pub const NOT_SERVED_TTL: Duration = Duration::from_secs(120);
 /// Outcomes kept for the failure-rate rule, and the minimum sample count.
 pub const RATE_WINDOW: usize = 20;
 pub const RATE_MIN_SAMPLES: usize = 5;
@@ -101,6 +106,10 @@ struct Inner {
     states: HashMap<String, KeyState>,
     models: HashMap<String, ModelState>,
     pairs: HashMap<(String, String), Pair>,
+    /// Models that recently answered 404. Unlike `models[*].failures` this is
+    /// not a circuit strike and never opens the circuit; it only keeps routing,
+    /// pins and swap targets off the model for `NOT_SERVED_TTL`.
+    not_served: HashMap<String, Instant>,
     recent_429: VecDeque<(Instant, String)>,
     throttled_until: Option<Instant>,
     jitter: u64,
@@ -159,6 +168,7 @@ impl NativePool {
                 states,
                 models: HashMap::new(),
                 pairs: HashMap::new(),
+                not_served: HashMap::new(),
                 recent_429: VecDeque::new(),
                 throttled_until: None,
                 jitter: 0x9e37_79b9_7f4a_7c15,
@@ -219,6 +229,35 @@ impl NativePool {
                 false
             }
         }
+    }
+
+    /// Remember a model the provider just answered 404 for. Routing, session
+    /// pins and swap targets skip it for `NOT_SERVED_TTL`; the model circuit is
+    /// untouched (a 404 never counts against it).
+    pub fn mark_model_not_served(&self, model: &str) {
+        if model.is_empty() {
+            return;
+        }
+        let mut g = self.g();
+        let now = Instant::now();
+        g.not_served
+            .retain(|_, t| now.duration_since(*t) <= NOT_SERVED_TTL);
+        g.not_served.insert(model.to_string(), now);
+    }
+
+    pub fn is_model_not_served(&self, model: &str) -> bool {
+        let mut g = self.g();
+        let now = Instant::now();
+        g.not_served
+            .retain(|_, t| now.duration_since(*t) <= NOT_SERVED_TTL);
+        g.not_served.contains_key(model)
+    }
+
+    /// A model is unavailable for routing/swap selection when its circuit is
+    /// open or it just answered 404. The two causes stay separate so a 404
+    /// never opens the circuit.
+    pub fn is_model_unavailable(&self, model: &str) -> bool {
+        self.is_model_circuit_open(model) || self.is_model_not_served(model)
     }
 
     /// Whole seconds until an open circuit resets (0 when closed).
@@ -503,6 +542,10 @@ impl KeyPool for NativePool {
             return;
         }
         let mut g = self.g();
+        if r.ok {
+            // A real answer clears the short 404 exclusion immediately.
+            g.not_served.remove(model);
+        }
         let m = g.models.entry(model.to_string()).or_default();
         m.requests += 1;
         if m.recent.len() == RATE_WINDOW {
@@ -747,6 +790,28 @@ mod tests {
             },
         );
         assert!(!p.is_model_circuit_open("m"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_not_served_model_is_skipped_without_opening_its_circuit() {
+        let p = pool(1);
+        p.mark_model_not_served("m");
+        assert!(p.is_model_not_served("m"));
+        assert!(p.is_model_unavailable("m"));
+        assert!(!p.is_model_circuit_open("m"));
+        tokio::time::advance(NOT_SERVED_TTL + Duration::from_secs(1)).await;
+        assert!(!p.is_model_not_served("m"));
+        assert!(!p.is_model_unavailable("m"));
+
+        p.mark_model_not_served("m");
+        p.record_model_result(
+            "m",
+            ModelResult {
+                ok: true,
+                ..ModelResult::default()
+            },
+        );
+        assert!(!p.is_model_not_served("m"));
     }
 
     #[tokio::test(start_paused = true)]

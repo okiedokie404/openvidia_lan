@@ -117,10 +117,11 @@ never reorders it. A route key may use `any` as its duration
 duration. A request carrying image content (`image_url`, `image`,
 `input_image`, attachments) only routes to, and only falls back to, a model
 with a fresh vision proof (`model-proof.json` `vision: true`): an image must
-never land on a text-only model. When every listed model's circuit is open,
-selection tries each entry's equal-or-stronger fallback (from favorites or
-fresh passing checks) and otherwise returns 503 with `Retry-After`; it never
-silently picks a weaker model.
+never land on a text-only model. When every listed model is unavailable (an
+open circuit or a 404 within the last 120 seconds), selection tries each
+entry's equal-or-stronger fallback (from favorites or fresh passing checks) and
+otherwise returns 503 with `Retry-After`; it never silently picks a weaker
+model.
 
 The classifier recognizes these canonical families from keywords in `messages`,
 `input`, `instructions` and `system`, including Chinese development terms:
@@ -152,7 +153,7 @@ in the order they can fire:
 | `circuit` | the requested model's circuit is already open | equal-or-stronger fallback |
 | `queue` | the upstream queue deadline (503 with queue evidence) | equal-or-stronger fallback |
 | `timeout` | the read deadline expired with no first byte | equal-or-stronger fallback |
-| `not-served` | the provider answers 404 for the model | equal-or-stronger fallback |
+| `not-served` | the provider answers 404 for the model (plain or account-scoped; an account-scoped 404 tries the other keys first) | equal-or-stronger fallback, up to 4 hops excluding every model already tried |
 | `vision` | a text-only model refuses the image (400/422 naming it) | vision-proof fallback |
 | `rejection` | a model reached by an earlier swap refuses the payload (400/422) | next equal-or-stronger fallback, excluding both models tried |
 
@@ -168,24 +169,35 @@ changes model, a native `reasoning_effort` injected for the previous model is
 dropped before the target's options are applied, because generic-template
 targets may refuse the field.
 
-Each trigger fires once per request, honors `X-OpenVidia-Strict-Model: 1`,
-`fallback: "off"` and explicit `fallback_to` lists, and is logged to
-`failover.jsonl`. Per-model `fallback` entries still beat the global default;
-the dashboard toggle writes the global default and clears leftover per-model
-`fallback` overrides from older builds (their `fallback_to` lists and effort
-settings are kept). A request that carries an image never lands on a text-only
-model: the target must carry a fresh vision proof. Because no text model can
-serve such a request at all, when no equal-or-stronger model has a vision
-proof the proxy swaps to the best-ranked vision-proven model instead of
-failing — the class floor applies only inside the vision-proven set. When a
-swap is skipped, the dashboard log names the reason (`fallback off`, no
-vision proof, no stronger class, no usable key pool). Because a read timeout
-means nothing reached the client, the
+The circuit, queue, timeout and vision swaps fire once per request; the
+`rejection` swap fires once, and the `not-served` swap is bounded multi-hop
+(`MAX_SWAP_HOPS = 4`), each hop excluding every model already tried and keeping
+the originally requested model as the class floor. All of them honor
+`X-OpenVidia-Strict-Model: 1`, `fallback: "off"` and explicit `fallback_to`
+lists, and are logged to `failover.jsonl`. Per-model `fallback` entries still
+beat the global default; the dashboard toggle writes the global default and
+clears leftover per-model `fallback` overrides from older builds (their
+`fallback_to` lists and effort settings are kept). A request that carries an
+image never lands on a text-only model: the target must carry a fresh vision
+proof. Because no text model can serve such a request at all, when no
+equal-or-stronger model has a vision proof the proxy swaps to the
+best-ranked vision-proven model instead of failing — the class floor applies
+only inside the vision-proven set. When a swap is skipped, the dashboard log
+names the reason (`fallback off`, no vision proof, no stronger class, no usable
+key pool). Because a read timeout means nothing reached the client, the
 `timeout` swap replays nothing; it exists so a model that hangs (or times out
 on a large image's prefill) does not burn its full read deadline on every
-request while the circuit needs three failures to open. The `not-served` swap
-also covers a streaming chat request: only the protocol shims pre-write their
-events, and they disable replay for streaming themselves. A request that
+request while the circuit needs three failures to open. A 404 never opens the
+model circuit: the model is kept out of routing, session pins, active-model
+repair and swap targets for 120 seconds (`NOT_SERVED_TTL`), and a successful
+answer clears that exclusion immediately. An account-scoped 404
+(`Function '<id>': Not found for account '<hash>'`) is not the model's verdict:
+the rotation phase skips that key for the rest of the phase without cooling it
+or scoring the model, tries the remaining eligible keys, and ends `NotServed`
+for the swap only when every eligible key declined. The `not-served` swap
+covers streaming chat and streaming `/v1/messages` and `/v1/responses`
+requests: a protocol shim may already have written its opening event, but no
+upstream model output has reached the client before the swap. A request that
 carries image content swaps only to a model with a fresh vision proof; with
 none available the request fails honestly instead of handing the image to a
 text-only model. That same guard applies when a text-only model answers the

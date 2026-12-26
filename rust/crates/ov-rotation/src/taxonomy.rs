@@ -73,6 +73,17 @@ pub fn classify(status: u16, body: Option<&[u8]>) -> FailureClass {
     }
 }
 
+/// NVIDIA NIM answers an account-scoped 404 with
+/// `Function '<uuid>': Not found for account '<hash>'`: the hosted function is
+/// not enabled for the key's account. Another key may belong to an account that
+/// has it, so the rotation phase tries the remaining keys instead of stopping.
+/// A 404 still never scores the model or opens its circuit.
+pub fn is_account_not_found(body: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"not found for account";
+    body.windows(NEEDLE.len())
+        .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+}
+
 /// Port of `_detail_from_body`: the human sentence out of an error body, max 400 chars.
 pub fn detail_from_body(body: &str) -> String {
     let body = body.trim();
@@ -154,6 +165,16 @@ mod tests {
         let body = br#"{"detail":"Inference connection error while making inference request"}"#;
         assert_eq!(classify(500, Some(body)), FailureClass::ProviderFault);
         assert_eq!(classify(500, Some(b"boom")), FailureClass::KeyFault);
+    }
+
+    #[test]
+    fn account_scoped_404_is_recognized() {
+        let body = br#"{"detail":"Function '8c5526a6-7ce6-4d65-b5d6-62c72144cf15': Not found for account 'SV2rVST_9wevV3XrdYAj-OE6H7XgFgiWVfbQPcGKavM'"}"#;
+        assert!(is_account_not_found(body));
+        assert!(!is_account_not_found(b"404 page not found"));
+        assert!(!is_account_not_found(b""));
+        assert_eq!(classify(404, Some(body)), FailureClass::NotServed);
+        assert!(!classify(404, Some(body)).counts_against_model());
     }
 
     #[test]
