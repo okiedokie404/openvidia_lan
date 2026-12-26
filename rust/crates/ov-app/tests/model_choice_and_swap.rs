@@ -20,6 +20,7 @@ const DEAD: &str = "deepseek-ai/deepseek-v4-flash";
 const ALIVE: &str = "thinkingmachines/inkling-2-small";
 const LIGHTNING: &str = "nvidia/nemotron-3.5-lightning-30b-a3b";
 const KIMI: &str = "moonshotai/kimi-k3.1-pro";
+const ULTRA: &str = "nvidia/nemotron-3-ultra-550b-a55b";
 const ACCOUNT_404_BODY: &str = r#"{"detail":"Function '8c5526a6-7ce6-4d65-b5d6-62c72144cf15': Not found for account 'SV2rVST_9wevV3XrdYAj-OE6H7XgFgiWVfbQPcGKavM'"}"#;
 
 struct Env {
@@ -727,6 +728,47 @@ async fn a_404_reaches_the_configured_fallback() {
     );
     let log = std::fs::read_to_string(e.data_path.join("failover.jsonl")).unwrap();
     assert!(log.contains("not-served"), "{log}");
+}
+
+// 26 Dec: `nvidia/nemotron-3-ultra-550b-a55b` answered `Function ... Not found
+// for account` on every key and the swap died with "no preset or passing model
+// of an equal or stronger class": no fallback_to, no frontier preset. The
+// shipped defaults now carry its fallback chain, so a bare `fallback: "on"` is
+// enough to leave the dead model.
+#[tokio::test]
+async fn a_404_on_nemotron_ultra_uses_the_default_fallback_chain() {
+    let opts = json!({"fallback": "on"});
+    let e = env(ULTRA, Some(opts), json!([ULTRA])).await;
+    mount_model(
+        &e.server,
+        ULTRA,
+        ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY),
+    )
+    .await;
+    mount_model(&e.server, KIMI, chat_ok(KIMI)).await;
+    let (status, headers, body) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({"model": ULTRA, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        headers
+            .get("x-openvidia-served-model")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        KIMI
+    );
+    assert_eq!(
+        headers
+            .get("x-openvidia-failover")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("{ULTRA} -> {KIMI}; motivo=not-served")
+    );
 }
 
 // Without a configured fallback the client still gets the 404, never a silent swap.

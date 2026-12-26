@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nvidia/nemotron-3-ultra-550b-a55b` had no `fallback_to` in the shipped
+  defaults, and no preset or validated model of its `frontier` class may be
+  swapped to implicitly, so an account-scoped 404 on every key ended the
+  request without a swap. The defaults now carry its explicit fallback chain
+  (`moonshotai/kimi-k3.1-pro`, then `stepfun-ai/step-5-preview`), tried in
+  order and skipping an unavailable or already-tried target. When a 404 still
+  ends without a swap, the log now names every candidate and why it was
+  skipped (`unavailable`, `no vision proof`, `<class> < <floor>`, or the
+  explicit list), so the dead end is diagnosable from the log alone.
+
 - An account-scoped NVIDIA NIM 404 (`Function '<id>': Not found for
   account '<hash>'`) stopped key rotation on the first key, failed the request
   and marked the model as not served even though another key's account may

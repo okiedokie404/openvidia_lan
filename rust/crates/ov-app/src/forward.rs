@@ -869,6 +869,7 @@ async fn forward_inner(
     }
     let mut not_served_hops = 0usize;
     let mut not_served_requested: Option<String> = None;
+    let mut not_served_dead_end = String::new();
     if outcome.class == Some(FailureClassTag::NotServed) {
         // The engine already tried every eligible key for this model. Remember the
         // 404 for routing/pins/swap targets, but never as a circuit strike.
@@ -893,12 +894,19 @@ async fn forward_inner(
             && req.payload.as_ref().is_some_and(Value::is_object)
         {
             let pool = st.pool.clone();
+            let unavailable = |m: &str| pool.is_model_unavailable(m) || tried.contains(m);
             let Some(t) = swap::pick_fallback_vision(
                 &st.config_dir,
-                &|m| pool.is_model_unavailable(m) || tried.contains(m),
+                &unavailable,
                 &requested,
                 vision_request,
             ) else {
+                not_served_dead_end = swap::fallback_dead_end(
+                    &st.config_dir,
+                    &unavailable,
+                    &requested,
+                    vision_request,
+                );
                 break;
             };
             if tried.contains(&t) {
@@ -996,12 +1004,17 @@ async fn forward_inner(
     if outcome.class == Some(FailureClassTag::NotServed) {
         let opts = model_options::load(&st.config_dir);
         let requested = not_served_requested.as_deref().unwrap_or(&model);
+        let detail = if not_served_dead_end.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", not_served_dead_end)
+        };
         let why = if !swap::fallback_allowed(&opts, requested, strict_header(&req)) {
             "fallback off".to_string()
         } else if not_served_hops == 0 {
-            "no preset or passing model of an equal or stronger class".to_string()
+            format!("no preset or passing model of an equal or stronger class{detail}")
         } else {
-            format!("no further equal-or-stronger fallback after {not_served_hops} hop(s)")
+            format!("no further equal-or-stronger fallback after {not_served_hops} hop(s){detail}")
         };
         if not_served_hops == 0 {
             st.log(&format!(

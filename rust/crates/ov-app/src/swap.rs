@@ -291,6 +291,69 @@ pub fn pick_fallback_vision(
     best(&presets).or_else(|| best(&passed))
 }
 
+/// Why no swap target qualified: every considered candidate, named with its
+/// class and the reason it was skipped (`unavailable`, `no vision proof`,
+/// `<class> < floor`). With an explicit `fallback_to` list, that list is the
+/// only source by policy, so only its entries are reported. A candidate the
+/// picker would have chosen appearing here means the caller's closure differs
+/// from the picker's, which is a bug worth naming.
+pub fn fallback_dead_end(
+    dir: &Path,
+    unavailable: &dyn Fn(&str) -> bool,
+    requested: &str,
+    vision_required: bool,
+) -> String {
+    let opts = model_options::load(dir);
+    let proofs = if vision_required {
+        Some(ProofStore::new(dir).load(ov_probe::clock::now() as u64))
+    } else {
+        None
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(list) = explicit_targets(&opts, requested) {
+        for m in list {
+            let reason = if m == requested {
+                "requested"
+            } else if unavailable(&m) {
+                "unavailable"
+            } else {
+                "eligible"
+            };
+            parts.push(format!("{m} ({reason})"));
+        }
+        return parts.join(", ");
+    }
+    let floor = rank(requested, &opts);
+    let mut order = load_presets(dir);
+    for m in ValidationStore::new(dir).passed() {
+        if !order.contains(&m) {
+            order.push(m);
+        }
+    }
+    for m in order {
+        if m == requested {
+            continue;
+        }
+        let class = model_class(&m, &opts);
+        let reason = if unavailable(&m) {
+            "unavailable".to_string()
+        } else if proofs
+            .as_ref()
+            .is_some_and(|p| p.get(&m).and_then(|x| x.vision) != Some(true))
+        {
+            "no vision proof".to_string()
+        } else if let Some(f) = floor
+            && rank(&m, &opts).map_or(true, |r| r < f)
+        {
+            format!("{} < {}", class.unwrap_or("unknown"), CLASSES[f])
+        } else {
+            "eligible".to_string()
+        };
+        parts.push(format!("{m} ({reason})"));
+    }
+    parts.join(", ")
+}
+
 /// `fallback_allowed` (`failover.py:168-177`): whether the user's settings permit a swap.
 pub fn fallback_allowed(opts: &Value, requested: &str, strict_header: Option<&str>) -> bool {
     if strict_header == Some("1") {
@@ -418,6 +481,59 @@ mod tests {
             get_fallback_model(&none, &[], &[], &none_open, "a/dead"),
             None
         );
+    }
+
+    // 26 Dec, the measured case: `nvidia/nemotron-3-ultra-550b-a55b` answered an
+    // account-scoped 404 on every key and the swap died with "no preset or
+    // passing model of an equal or stronger class". The shipped defaults now
+    // give it an explicit fallback chain, honored in order and skipping an
+    // unavailable target.
+    #[test]
+    fn nemotron_ultra_has_a_default_fallback_chain() {
+        let o = opts();
+        assert_eq!(
+            get_fallback_model(&o, &[], &[], &none_open, "nvidia/nemotron-3-ultra-550b-a55b"),
+            Some("moonshotai/kimi-k3.1-pro".into())
+        );
+        let kimi_down = |m: &str| m == "moonshotai/kimi-k3.1-pro";
+        assert_eq!(
+            get_fallback_model(&o, &[], &[], &kimi_down, "nvidia/nemotron-3-ultra-550b-a55b"),
+            Some("stepfun-ai/step-5-preview".into())
+        );
+    }
+
+    // The dead-end log names every candidate and why it was skipped, so a 404
+    // without a swap is diagnosable from the log alone.
+    #[test]
+    fn dead_end_names_candidates_and_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("presets.json"),
+            r#"["vendor/model-8b-instruct"]"#,
+        )
+        .unwrap();
+        let s = fallback_dead_end(dir.path(), &none_open, "deepseek-ai/deepseek-v4-flash", false);
+        assert_eq!(s, "vendor/model-8b-instruct (small < fast)");
+        let down = |m: &str| m == "vendor/model-8b-instruct";
+        let s = fallback_dead_end(dir.path(), &down, "deepseek-ai/deepseek-v4-flash", false);
+        assert_eq!(s, "vendor/model-8b-instruct (unavailable)");
+    }
+
+    // With an explicit `fallback_to` list the presets are not candidates by
+    // policy, and an unavailable explicit target is named as such.
+    #[test]
+    fn dead_end_reports_the_explicit_list() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("presets.json"), r#"["z-ai/glm-5.3-flash"]"#).unwrap();
+        std::fs::write(
+            dir.path().join("model_options.json"),
+            r#"{"fallback": "on", "per_model": {"moonshotai/kimi-k3.1-pro":
+               {"fallback_to": ["stepfun-ai/step-5-preview"]}}}"#,
+        )
+        .unwrap();
+        let stepfun_down = |m: &str| m == "stepfun-ai/step-5-preview";
+        let s = fallback_dead_end(dir.path(), &stepfun_down, "moonshotai/kimi-k3.1-pro", false);
+        assert_eq!(s, "stepfun-ai/step-5-preview (unavailable)");
     }
 
     // failover.py:130-165 — never a weaker class, never an unknown one.

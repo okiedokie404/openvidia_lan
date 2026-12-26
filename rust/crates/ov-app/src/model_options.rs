@@ -28,6 +28,7 @@ pub fn defaults() -> Value {
             },
             "nvidia/nemotron-3-ultra-550b-a55b": {
                 "thinking": "off",
+                "fallback_to": ["moonshotai/kimi-k3.1-pro", "stepfun-ai/step-5-preview"],
                 "extra_payload": {
                     "chat_template_kwargs": {"enable_thinking": false},
                     "temperature": 1.0,

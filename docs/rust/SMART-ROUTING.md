@@ -184,7 +184,11 @@ equal-or-stronger model has a vision proof the proxy swaps to the
 best-ranked vision-proven model instead of failing — the class floor applies
 only inside the vision-proven set. When a swap is skipped, the dashboard log
 names the reason (`fallback off`, no vision proof, no stronger class, no usable
-key pool). Because a read timeout means nothing reached the client, the
+key pool) and, for a 404 dead end, every candidate with the reason it was
+skipped (`unavailable`, `no vision proof`, `<class> < <floor>`, or the explicit
+list). The shipped defaults give `nvidia/nemotron-3-ultra-550b-a55b` an
+explicit fallback chain (`moonshotai/kimi-k3.1-pro`, then
+`stepfun-ai/step-5-preview`), so a 404 on every key still answers. Because a read timeout means nothing reached the client, the
 `timeout` swap replays nothing; it exists so a model that hangs (or times out
 on a large image's prefill) does not burn its full read deadline on every
 request while the circuit needs three failures to open. A 404 never opens the
