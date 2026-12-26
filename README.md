@@ -314,7 +314,10 @@ inside the vision-proven set.
 
 The `not-served` swap is bounded multi-hop (at most four hops): each hop
 excludes every model already tried and keeps the originally requested model
-as the floor. A 404 never opens the model circuit; the model is excluded from
+as the floor. A swapped-to model that rejects the payload with a 400-class
+answer is one more dead candidate: the chain logs
+`rejected the swapped payload (<status>); trying the next fallback` and hops
+on. A 404 never opens the model circuit; the model is excluded from
 routing, session pins, active-model repair and swap targets for 120 seconds,
 and a real answer clears the exclusion immediately.
 
@@ -368,7 +371,7 @@ openvidia_lan (3.1.0 fork)
 │   │   downgrade to the best usable model as a last resort
 │   ├── vision: image requests only land on models with a fresh vision proof
 │   ├── 404: skips the key's account, not the key; model excluded 120 s;
-│   │   bounded multi-hop (≤4) before any output reaches the client
+│   │   bounded multi-hop (≤4), a 400 on a swap target hops on
 │   └── every swap announced in headers, reply model field and failover.jsonl
 │
 ├── Dashboard (English / Traditional Chinese)

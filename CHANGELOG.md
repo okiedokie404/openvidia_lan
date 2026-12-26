@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proof`, `<class> < <floor>`, or the explicit list), so the dead end is
   diagnosable from the log alone.
 
+- A swapped-to model that answers a 400-class rejection no longer ends the
+  404 swap chain with an unexplained `Invalid request` to the client
+  (measured live: the nemotron-ultra downgrade landed on qwen4-35b, which
+  answered `400 Invalid request`). Within the same bounded hop budget the
+  chain treats that candidate as dead, logs `rejected the swapped payload
+  (<status>); trying the next fallback` and tries the next one; the final
+  rejection names how many hops were spent. A 400 from the originally
+  requested model is still returned as-is.
+
 - An account-scoped NVIDIA NIM 404 (`Function '<id>': Not found for
   account '<hash>'`) stopped key rotation on the first key, failed the request
   and marked the model as not served even though another key's account may

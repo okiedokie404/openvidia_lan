@@ -895,9 +895,20 @@ async fn forward_inner(
         tried.insert(model.clone());
         while allowed
             && not_served_hops < MAX_SWAP_HOPS
-            && outcome.class == Some(FailureClassTag::NotServed)
+            && (outcome.class == Some(FailureClassTag::NotServed)
+                || (not_served_hops > 0 && outcome.class == Some(FailureClassTag::Deterministic)))
             && req.payload.as_ref().is_some_and(Value::is_object)
         {
+            if outcome.class == Some(FailureClassTag::Deterministic) {
+                // The swapped-to model refused the payload with a 400-class
+                // answer. That may be the request's fault or the model's
+                // profile; either way this candidate is dead for this request
+                // and the chain tries the next one, still bounded by
+                // MAX_SWAP_HOPS and the tried set.
+                st.log(&format!(
+                    "⇄ {model} rejected the swapped payload ({last_status}); trying the next fallback"
+                ));
+            }
             let pool = st.pool.clone();
             let unavailable = |m: &str| pool.is_model_unavailable(m) || tried.contains(m);
             let Some(t) = swap::pick_fallback_vision(
@@ -1003,7 +1014,12 @@ async fn forward_inner(
         } else {
             detail
         };
-        st.log(&format!("request rejected by {model}: {why}"));
+        let hops = if not_served_hops > 0 {
+            format!(" after {not_served_hops} swap hop(s)")
+        } else {
+            String::new()
+        };
+        st.log(&format!("request rejected by {model}{hops}: {why}"));
         return Err(Failure {
             status: if last_status == 0 { 400 } else { last_status },
             body: json!({"error": error_message(&outcome, "request rejected"), "last_upstream_status": last_status}),

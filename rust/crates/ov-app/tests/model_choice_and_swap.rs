@@ -21,6 +21,7 @@ const ALIVE: &str = "thinkingmachines/inkling-2-small";
 const LIGHTNING: &str = "nvidia/nemotron-3.5-lightning-30b-a3b";
 const KIMI: &str = "moonshotai/kimi-k3.1-pro";
 const ULTRA: &str = "nvidia/nemotron-3-ultra-550b-a55b";
+const QWEN: &str = "qwen/qwen4-35b-a3b";
 const ACCOUNT_404_BODY: &str = r#"{"detail":"Function '8c5526a6-7ce6-4d65-b5d6-62c72144cf15': Not found for account 'SV2rVST_9wevV3XrdYAj-OE6H7XgFgiWVfbQPcGKavM'"}"#;
 
 struct Env {
@@ -745,6 +746,55 @@ async fn a_404_on_nemotron_ultra_downgrades_to_a_routing_model() {
         &e.server,
         ULTRA,
         ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY),
+    )
+    .await;
+    mount_model(&e.server, LIGHTNING, chat_ok(LIGHTNING)).await;
+    let (status, headers, body) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({"model": ULTRA, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        headers
+            .get("x-openvidia-served-model")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        LIGHTNING
+    );
+    assert_eq!(
+        headers
+            .get("x-openvidia-failover")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("{ULTRA} -> {LIGHTNING}; motivo=not-served")
+    );
+    let log = std::fs::read_to_string(e.data_path.join("failover.jsonl")).unwrap();
+    assert!(log.contains("not-served"), "{log}");
+}
+
+// 26 Dec, the follow-up measured incident: the 404 downgrade landed on
+// `qwen/qwen4-35b-a3b`, which answered 400 "Invalid request", and the chain
+// ended there with the client holding an unexplained 400. A swapped-to model
+// that rejects the payload is one more dead candidate, not the end: the chain
+// hops to the next one, still bounded by MAX_SWAP_HOPS.
+#[tokio::test]
+async fn a_400_on_a_swap_target_hops_to_the_next_candidate() {
+    let opts = json!({"fallback": "on"});
+    let e = env_full_with(ULTRA, Some(opts), json!([QWEN, LIGHTNING]), None, None).await;
+    mount_model(
+        &e.server,
+        ULTRA,
+        ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY),
+    )
+    .await;
+    mount_model(
+        &e.server,
+        QWEN,
+        ResponseTemplate::new(400).set_body_string(r#"{"error":{"message":"Invalid request"}}"#),
     )
     .await;
     mount_model(&e.server, LIGHTNING, chat_ok(LIGHTNING)).await;

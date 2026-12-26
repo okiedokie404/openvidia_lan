@@ -335,13 +335,29 @@ key and requests died without a swap. Full narrative per change in
 - The routing layer's equal-or-stronger repair keeps `allow_downgrade:
   false`: an automatic route choice must not become weaker in silence.
 
-### 8.5 Tests
+### 8.5 A 400 on a swap target hops on (`aaf820f` follow-up)
+
+- Measured live after `aaf820f`: the nemotron-ultra downgrade landed on
+  `qwen/qwen4-35b-a3b`, which answered `400 Invalid request`, and the chain
+  ended there — the client held an unexplained 400 and the log showed the
+  swap line followed by nothing.
+- The `not-served` chain now treats a 400-class rejection on a swapped-to
+  model as one more dead candidate: within the same `MAX_SWAP_HOPS` budget it
+  logs `rejected the swapped payload (<status>); trying the next fallback`,
+  excludes the model and hops on. The final rejection log names how many
+  hops were spent (`request rejected by <model> after N swap hop(s): ...`).
+- A 400 from the originally requested model is still returned as-is: before
+  any swap, a deterministic rejection is about the request, and the vision
+  refusal swap covers the one model-caused case.
+
+### 8.6 Tests
 
 - Unit (`swap.rs`): routing entries are swap candidates with presets keeping
   priority; downgrade only with `allow_downgrade`; the best-ranked wins, not
   the first; unknown-class requests still never swap implicitly.
 - Integration (`model_choice_and_swap.rs`): a 404 on nemotron-ultra
   downgrades through the routing table to a working model and answers 200
-  with `motivo=not-served`, recorded in `failover.jsonl`.
+  with `motivo=not-served`, recorded in `failover.jsonl`; a 400 on the first
+  swap target hops to the next candidate and still answers 200.
 - Rust checks were not executed on the Windows edit host (no toolchain);
   verification happens on the build host or in CI.
