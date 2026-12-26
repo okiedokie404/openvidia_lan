@@ -564,6 +564,7 @@ async fn summarize(
             method: reqwest::Method::POST,
             path: "chat/completions",
             payload: Some(payload),
+            options_base: None,
             raw_body: None,
             headers: &headers,
             strict_model: true,

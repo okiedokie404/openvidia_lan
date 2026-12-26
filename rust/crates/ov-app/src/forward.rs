@@ -326,6 +326,12 @@ pub struct Request<'a> {
     /// Path below the upstream base, e.g. `chat/completions`.
     pub path: &'a str,
     pub payload: Option<Value>,
+    /// The payload as it was before `model_options::apply` ran for the first
+    /// model. A swap resets to it, so the previous model's injected fields
+    /// (`chat_template_kwargs`, per-model `extra_payload`, effort payloads)
+    /// do not ride along into a target that may reject them with a 400 the
+    /// request itself never caused.
+    pub options_base: Option<Value>,
     pub raw_body: Option<Bytes>,
     pub headers: &'a AxumHeaders,
     pub strict_model: bool,
@@ -899,16 +905,6 @@ async fn forward_inner(
                 || (not_served_hops > 0 && outcome.class == Some(FailureClassTag::Deterministic)))
             && req.payload.as_ref().is_some_and(Value::is_object)
         {
-            if outcome.class == Some(FailureClassTag::Deterministic) {
-                // The swapped-to model refused the payload with a 400-class
-                // answer. That may be the request's fault or the model's
-                // profile; either way this candidate is dead for this request
-                // and the chain tries the next one, still bounded by
-                // MAX_SWAP_HOPS and the tried set.
-                st.log(&format!(
-                    "⇄ {model} rejected the swapped payload ({last_status}); trying the next fallback"
-                ));
-            }
             let pool = st.pool.clone();
             let unavailable = |m: &str| pool.is_model_unavailable(m) || tried.contains(m);
             let Some(t) = swap::pick_fallback_vision(
@@ -943,7 +939,17 @@ async fn forward_inner(
             } else {
                 "failover to"
             };
-            st.log(&format!("⇄ {model} not served (404) → {verb} {t}"));
+            // Name the actual outcome of the previous hop. After a 400 on the
+            // swapped-to model this is not a 404; blaming "not served" would
+            // send the reader hunting for a model death that never happened.
+            let why = match outcome.class {
+                Some(FailureClassTag::NotServed) => "not served (404)".to_string(),
+                Some(FailureClassTag::Deterministic) => {
+                    format!("rejected the swapped payload (HTTP {last_status})")
+                }
+                _ => "failed".to_string(),
+            };
+            st.log(&format!("⇄ {model} {why} → {verb} {t}"));
             let next_swap = Failover {
                 requested: requested.clone(),
                 served: t.clone(),
@@ -1115,7 +1121,8 @@ fn record_final_model_failure(pool: &NativePool, model: &str, outcome: &Outcome)
     );
 }
 
-/// Point the request at `target`, re-apply the thinking options for that model
+/// Point the request at `target`, reset the payload to its pre-apply state,
+/// re-apply the thinking options for that model
 /// (`config.apply_model_options`, `proxy_app.py:865`) and return the new body.
 fn switch_model(st: &AppState, req: &mut Request<'_>, target: &str) -> Option<Bytes> {
     let payload = req.payload.as_mut()?;
@@ -1124,16 +1131,37 @@ fn switch_model(st: &AppState, req: &mut Request<'_>, target: &str) -> Option<By
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    // The first model's options were applied by the handler. A native
-    // `reasoning_effort` written for it (Step, GLM, MiniMax, ...) does not
-    // belong in the payload of a generic-template target and some NIM models
-    // reject the unknown field; drop it before the target's own options apply.
-    if previous != target
-        && model_options::sets_reasoning_effort(&previous)
-        && !model_options::sets_reasoning_effort(target)
-        && let Some(object) = payload.as_object_mut()
-    {
-        object.remove("reasoning_effort");
+    if previous != target {
+        // The handler applied the first model's options into this payload:
+        // `reasoning_effort`, per-model `extra_payload` (`chat_template_kwargs`,
+        // sampling) and effort payloads. Those fields belong to the previous
+        // model, and a target may reject them with a 400 the request never
+        // caused — the measured qwen4 case. Reset to the pre-apply snapshot and
+        // let the target's own options apply fresh. Only two things may have
+        // legitimately changed since the snapshot: the message list (compaction)
+        // and `stream_options` (usage injection) — both are kept.
+        if let Some(base) = req.options_base.as_ref()
+            && let (Some(base_obj), Some(obj)) = (base.as_object(), payload.as_object_mut())
+        {
+            obj.retain(|key, value| match base_obj.get(key) {
+                Some(base_value) => {
+                    key == "messages" || key == "stream_options" || value == base_value
+                }
+                None => key == "messages" || key == "stream_options",
+            });
+        }
+        // Without a snapshot (protocol shims, compaction continuations) the
+        // narrow case is still handled: a native `reasoning_effort` written for
+        // the previous model (Step, GLM, MiniMax, ...) does not belong in the
+        // payload of a generic-template target and some NIM models reject the
+        // unknown field; drop it before the target's own options apply.
+        if req.options_base.is_none()
+            && model_options::sets_reasoning_effort(&previous)
+            && !model_options::sets_reasoning_effort(target)
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.remove("reasoning_effort");
+        }
     }
     payload["model"] = json!(target);
     model_options::apply(&st.config_dir, payload);

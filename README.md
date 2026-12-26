@@ -314,10 +314,12 @@ inside the vision-proven set.
 
 The `not-served` swap is bounded multi-hop (at most four hops): each hop
 excludes every model already tried and keeps the originally requested model
-as the floor. A swapped-to model that rejects the payload with a 400-class
-answer is one more dead candidate: the chain logs
-`rejected the swapped payload (<status>); trying the next fallback` and hops
-on. A 404 never opens the model circuit; the model is excluded from
+as the floor, and the log names the real outcome of the previous hop — a
+400 on a swap target reads `rejected the swapped payload (HTTP 400)`, not
+`not served (404)`. The swap also resets the payload to its pre-apply
+snapshot, so the previous model's injected options (`chat_template_kwargs`,
+`extra_payload` sampling, effort payloads) never reach a target that may
+reject them. A 404 never opens the model circuit; the model is excluded from
 routing, session pins, active-model repair and swap targets for 120 seconds,
 and a real answer clears the exclusion immediately.
 

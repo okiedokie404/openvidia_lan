@@ -174,9 +174,13 @@ The circuit, queue, timeout and vision swaps fire once per request; the
 (`MAX_SWAP_HOPS = 4`), each hop excluding every model already tried and keeping
 the originally requested model as the class floor. A swapped-to model that
 answers a 400-class rejection is one more dead candidate: the chain hops to
-the next one within the same budget and logs
-`rejected the swapped payload (<status>); trying the next fallback` (a 400
-from the originally requested model is still returned as-is). All of them honor
+the next one within the same budget, logging the real outcome per hop
+(`rejected the swapped payload (HTTP 400)`, never a misleading `not served`
+for a model that answered). A 400 from the originally requested model is
+still returned as-is. A swap also resets the payload to its pre-apply
+snapshot, so the previous model's injected options (`chat_template_kwargs`,
+per-model `extra_payload`, effort payloads) never reach a target that may
+reject them. All of them honor
 `X-OpenVidia-Strict-Model: 1`, `fallback: "off"` and explicit `fallback_to`
 lists, and are logged to `failover.jsonl`. Per-model `fallback` entries still
 beat the global default; the dashboard toggle writes the global default and

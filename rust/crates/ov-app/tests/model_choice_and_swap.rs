@@ -825,6 +825,51 @@ async fn a_400_on_a_swap_target_hops_to_the_next_candidate() {
     assert!(log.contains("not-served"), "{log}");
 }
 
+// 26 Dec, the measured qwen4 400: the handler had applied nemotron-ultra's
+// shipped per-model options (`extra_payload`: chat_template_kwargs,
+// temperature 1.0, top_p 0.95) into the payload, the swap reused them, and
+// qwen4-35b answered `400 Invalid request` for fields it never asked for. A
+// swap resets to the pre-apply payload, so only the target's own options run.
+#[tokio::test]
+async fn a_swap_does_not_carry_the_previous_models_applied_options() {
+    let opts = json!({"fallback": "on"});
+    let e = env_full_with(ULTRA, Some(opts), json!([QWEN]), None, None).await;
+    mount_model(
+        &e.server,
+        ULTRA,
+        ResponseTemplate::new(404).set_body_string(ACCOUNT_404_BODY),
+    )
+    .await;
+    mount_model(&e.server, QWEN, chat_ok(QWEN)).await;
+    let (status, _, body) = post(
+        &e.built.router,
+        "/v1/chat/completions",
+        json!({"model": ULTRA, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let requests = e.server.received_requests().await.unwrap_or_default();
+    let payloads: Vec<Value> = requests
+        .iter()
+        .filter_map(|r| serde_json::from_slice(&r.body).ok())
+        .collect();
+    let ultra = payloads
+        .iter()
+        .find(|v| v["model"] == json!(ULTRA))
+        .expect("ultra request");
+    // Sanity: the shipped per-model defaults were applied on the way in.
+    assert!(ultra.get("chat_template_kwargs").is_some(), "{ultra}");
+    assert_eq!(ultra["temperature"], json!(1.0), "{ultra}");
+    let qwen = payloads
+        .iter()
+        .find(|v| v["model"] == json!(QWEN))
+        .expect("qwen request");
+    assert!(qwen.get("chat_template_kwargs").is_none(), "{qwen}");
+    assert!(qwen.get("temperature").is_none(), "{qwen}");
+    assert!(qwen.get("top_p").is_none(), "{qwen}");
+    assert!(qwen.get("reasoning_effort").is_none(), "{qwen}");
+}
+
 // Without a configured fallback the client still gets the 404, never a silent swap.
 #[tokio::test]
 async fn a_404_without_a_fallback_is_returned_as_is() {

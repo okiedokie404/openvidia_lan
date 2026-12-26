@@ -335,17 +335,30 @@ key and requests died without a swap. Full narrative per change in
 - The routing layer's equal-or-stronger repair keeps `allow_downgrade:
   false`: an automatic route choice must not become weaker in silence.
 
-### 8.5 A 400 on a swap target hops on (`aaf820f` follow-up)
+### 8.5 The qwen4 400 on a swap target (`aaf820f` follow-up, 26 Dec)
 
 - Measured live after `aaf820f`: the nemotron-ultra downgrade landed on
   `qwen/qwen4-35b-a3b`, which answered `400 Invalid request`, and the chain
   ended there — the client held an unexplained 400 and the log showed the
   swap line followed by nothing.
-- The `not-served` chain now treats a 400-class rejection on a swapped-to
-  model as one more dead candidate: within the same `MAX_SWAP_HOPS` budget it
-  logs `rejected the swapped payload (<status>); trying the next fallback`,
-  excludes the model and hops on. The final rejection log names how many
-  hops were spent (`request rejected by <model> after N swap hop(s): ...`).
+- Display fix first: the next hop logged `qwen4 not served (404)` even
+  though qwen4 had answered 400 — the verb was inherited from the chain's
+  opening 404. Each hop now logs its own outcome: `not served (404)` or
+  `rejected the swapped payload (HTTP 400)`, before the chosen target.
+- Root cause: the swap reused the payload after the handler had applied the
+  first model's options. nemotron-ultra's shipped `extra_payload`
+  (`chat_template_kwargs {"enable_thinking": false}`, `temperature: 1.0`,
+  `top_p: 0.95`) rode along into qwen4, which rejects such fields with
+  `400 Invalid request`. `switch_model` now resets the payload to its
+  pre-apply snapshot (`Request.options_base`, captured by the chat handler
+  before `model_options::apply`), keeps the message list (compaction) and
+  `stream_options` (usage injection), and lets the target's own options
+  apply fresh. Client-set fields survive: `apply` only fills missing keys,
+  so the snapshot carries them exactly. Paths without a snapshot (protocol
+  shims, compaction continuations) keep the narrow `reasoning_effort` drop.
+- Within the same `MAX_SWAP_HOPS` budget the chain treats the rejection as
+  one more dead candidate and hops on; the final rejection log names how
+  many hops were spent (`request rejected by <model> after N swap hop(s): ...`).
 - A 400 from the originally requested model is still returned as-is: before
   any swap, a deterministic rejection is about the request, and the vision
   refusal swap covers the one model-caused case.
@@ -358,6 +371,8 @@ key and requests died without a swap. Full narrative per change in
 - Integration (`model_choice_and_swap.rs`): a 404 on nemotron-ultra
   downgrades through the routing table to a working model and answers 200
   with `motivo=not-served`, recorded in `failover.jsonl`; a 400 on the first
-  swap target hops to the next candidate and still answers 200.
+  swap target hops to the next candidate and still answers 200; the swapped
+  payload reaches the target without the previous model's applied options
+  (`chat_template_kwargs`, `temperature`, `top_p`, `reasoning_effort`).
 - Rust checks were not executed on the Windows edit host (no toolchain);
   verification happens on the build host or in CI.

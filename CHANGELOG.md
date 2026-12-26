@@ -28,10 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   404 swap chain with an unexplained `Invalid request` to the client
   (measured live: the nemotron-ultra downgrade landed on qwen4-35b, which
   answered `400 Invalid request`). Within the same bounded hop budget the
-  chain treats that candidate as dead, logs `rejected the swapped payload
-  (<status>); trying the next fallback` and tries the next one; the final
-  rejection names how many hops were spent. A 400 from the originally
-  requested model is still returned as-is.
+  chain treats that candidate as dead, logs one line per hop naming the real
+  outcome (`not served (404)` or `rejected the swapped payload (HTTP 400)`)
+  and the chosen target, and hops on; the final rejection names how many
+  hops were spent. A 400 from the originally requested model is still
+  returned as-is.
+- Root cause of that 400 found and fixed: the swap reused the payload after
+  the handler had applied the first model's options, so nemotron-ultra's
+  shipped `extra_payload` (`chat_template_kwargs`, `temperature: 1.0`,
+  `top_p: 0.95`) rode along into a model that rejects those fields. A swap
+  now resets the payload to its pre-apply snapshot, keeps only the message
+  list (compaction) and `stream_options` (usage injection), and lets the
+  target's own options apply fresh. Client-set fields survive: `apply` only
+  ever fills missing keys, so the snapshot carries them exactly.
 
 - An account-scoped NVIDIA NIM 404 (`Function '<id>': Not found for
   account '<hash>'`) stopped key rotation on the first key, failed the request

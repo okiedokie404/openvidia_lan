@@ -294,6 +294,7 @@ pub(crate) async fn models(
             method: reqwest::Method::GET,
             path: "models",
             payload: None,
+            options_base: None,
             raw_body: None,
             headers: &forward_headers,
             strict_model: true,
@@ -550,6 +551,7 @@ async fn catch_all(
         }
         // Thinking toggle (`proxy_app.py:790-795`): the dashboard setting never overrides the client.
         // Apply it after routing so a model selected here receives its own native fields.
+        let mut options_base = None;
         if p.get("model")
             .and_then(Value::as_str)
             .is_some_and(|m| !m.is_empty())
@@ -559,6 +561,7 @@ async fn catch_all(
             if *p != before {
                 raw_body = None;
             }
+            options_base = Some(before);
         }
         // Auto-compaction (`proxy_app.py:796-813`): chat requests only.
         if path.ends_with("chat/completions") && crate::compact::compact_payload(&st, p).await {
@@ -628,6 +631,7 @@ async fn catch_all(
             method: parts.method.clone(),
             path: &path,
             payload,
+            options_base,
             raw_body,
             headers: &parts.headers,
             strict_model: strict,
