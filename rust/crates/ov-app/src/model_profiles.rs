@@ -148,12 +148,23 @@ fn function_takes_no_arguments(tool: &Value) -> bool {
     }
 }
 
+/// Models measured to reject OpenAI's `reasoning_effort` with a bare
+/// "Invalid request" 400 (qwen4-35b-a3b, 26 Dec: the field alone 400s, the
+/// same payload without it answers). Clients such as OpenCode send it for any
+/// model they declare reasoning-capable, so it is dropped for the functions
+/// on this list instead of failing the whole request.
+fn strip_rejected_reasoning_effort(model: &str, obj: &mut Map<String, Value>) {
+    let rejects = matches!(model.trim().to_lowercase().as_str(), "qwen/qwen4-35b-a3b");
+    if rejects {
+        obj.remove("reasoning_effort");
+    }
+}
+
 /// NVIDIA NIM/vLLM for Super VL can invent arguments when a zero-argument
 /// tool is forced with required or a named function. The NIM guide's safe
 /// choice is auto. Only forced choices are changed; auto/none and tools that
 /// declare arguments are left untouched.
-fn avoid_forced_no_argument_tool(model: &str, obj: &mut Map<String, Value>) {
-    if !model
+fn avoid_forced_no_argument_tool(model: &str, obj: &mut Map<String, Value>) {    if !model
         .trim()
         .eq_ignore_ascii_case("nvidia/nemotron-3.5-super-vl-120b-a12b")
     {
@@ -206,6 +217,7 @@ pub fn normalize_payload(profile: &ModelProfile, payload: &mut Value) {
         .to_string();
 
     avoid_forced_no_argument_tool(&model, obj);
+    strip_rejected_reasoning_effort(&model, obj);
 
     if is_mistral(profile.name, &model) {
         let has_tool_role = obj
@@ -247,6 +259,28 @@ pub fn normalize_payload(profile: &ModelProfile, payload: &mut Value) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn qwen4_rejects_reasoning_effort_so_it_is_stripped() {
+        // Measured 26 Dec: `reasoning_effort` alone 400s ("Invalid request"),
+        // the same payload without it answers. OpenCode 2.6.7 sends the field
+        // for models it declares reasoning-capable.
+        let payload = json!({
+            "model": "qwen/qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "medium",
+        });
+        let out = normalized("qwen/qwen4-35b-a3b", payload);
+        assert!(out.get("reasoning_effort").is_none());
+        // Models with no rejection evidence keep the client's field.
+        let payload = json!({
+            "model": "moonshotai/kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "medium",
+        });
+        let out = normalized("moonshotai/kimi-k3.1-pro", payload);
+        assert_eq!(out["reasoning_effort"], json!("medium"));
+    }
 
     #[test]
     fn defaults_match_the_python_constant() {
