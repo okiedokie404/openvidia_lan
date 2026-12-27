@@ -884,7 +884,10 @@ async fn forward_inner(
                 detail
             };
             st.log(&format!("request rejected by {model}: {why}"));
-            st.log(&format!("  rejected payload fields: {}", payload_keys(req)));
+            st.log(&format!(
+                "  rejected payload fields: {}",
+                payload_keys(&req)
+            ));
         }
         return Err(Failure {
             status: if last_status == 0 { 400 } else { last_status },
@@ -1041,7 +1044,10 @@ async fn forward_inner(
             String::new()
         };
         st.log(&format!("request rejected by {model}{hops}: {why}"));
-        st.log(&format!("  rejected payload fields: {}", payload_keys(req)));
+        st.log(&format!(
+            "  rejected payload fields: {}",
+            payload_keys(&req)
+        ));
         return Err(Failure {
             status: if last_status == 0 { 400 } else { last_status },
             body: json!({"error": error_message(&outcome, "request rejected"), "last_upstream_status": last_status}),
