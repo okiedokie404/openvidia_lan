@@ -23,6 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dashboard. Setup and limits are documented in
   [docs/rust/DSH-TEAM-ROUTING.md](docs/rust/DSH-TEAM-ROUTING.md).
 
+### Fixed
+
+- The Auto-routing status now always shows the DSH team binding count when the
+  upgraded backend is present, including zero, so an upgraded page can be
+  distinguished from a stale browser bundle or a configuration that is not
+  creating bindings. The English label reads `team sessions` and the
+  Traditional Chinese label is `團隊綁定` instead of the misleading `團隊租約`.
+  Embedded dashboard assets are served with `Cache-Control: no-store` so a
+  browser cannot keep an old `main.js` after the binary is upgraded.
+
 ## [3.2.0] - 2026-12-26
 
 Fork release based on OpenVidia LAN 3.1.0.

@@ -31,6 +31,13 @@ fn asset(bytes: &'static [u8], mime: &'static str) -> Response {
     let mut r = Response::new(Body::from(bytes));
     r.headers_mut()
         .insert("content-type", HeaderValue::from_static(mime));
+    // The bundle is embedded in the binary under stable URLs. Without an
+    // explicit policy browsers may keep an older main.js after an upgrade,
+    // hiding new dashboard fields while the upgraded backend is already live.
+    r.headers_mut().insert(
+        "cache-control",
+        HeaderValue::from_static("no-store, max-age=0"),
+    );
     r
 }
 

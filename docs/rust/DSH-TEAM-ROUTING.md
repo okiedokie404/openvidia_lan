@@ -38,7 +38,7 @@ profile 目錄下找同名檔案。修改前先關閉 DSH，或修改後重新�
 
 | 設定 | 作用 |
 |---|---|
-| `x-openvidia-team: "1"` | 告訴 OpenVidia 這個 provider 的 alias 請求使用團隊租約；一般 OpenAI 相容客戶端不會被影響 |
+| `x-openvidia-team: "1"` | 告訴 OpenVidia 這個 provider 的 alias 請求使用團隊綁定；一般 OpenAI 相容客戶端不會被影響 |
 | `x-openvidia-agent: dsh` | 只挑選 `agente` 為空或 `dsh` 的路由項目 |
 | `compat.promptCacheKeyMode: enabled` | DSH 的 pi-ai adapter 把每個 Agent Session 自己的 id 放進 `prompt_cache_key`；OpenVidia 讀取後會移除，不轉送給 NVIDIA |
 
@@ -88,24 +88,24 @@ DSH 帶 `tools` 的請求通常命為 `code:medium:short`；內容變長或出�
 
 `agente: ""` 對所有 agent 開放；也可以另列 `agente: "dsh"` 的專屬候選。
 若某項寫了其他 agent 名稱，帶 `x-openvidia-agent: dsh` 的請求不會入選它。
-模型必須通過當時的可用性檢查：熔斷開啟或剛收到 `not-served` 的模型不會被選入租約。
+模型必須通過當時的可用性檢查：熔斷開啟或剛收到 `not-served` 的模型不會被選入綁定。
 
 ## 3. 實際上如何分配
 
 1. DSH Team 建立 Lead 和每個 subagent，各自有獨立的 Session id。
 2. 某 Session 的第一步帶 `prompt_cache_key` 抵達 OpenVidia；OpenVidia 依內容選出
    route，列出該 route 中目前可用的候選。
-3. OpenVidia 在**同一個鎖內**選出目前持有最少租約的候選並登記租約，所以多個
+3. OpenVidia 在**同一個鎖內**選出目前綁定最少的候選並登記綁定，所以多個
    subagent 同時送出第一步時，不會都看到同一份舊負載而全擠到同一顆模型。
-   租約數相同時按 route 順序循環分配。普通 session pin 也計入模型租約數。
-4. 同一 Session 後續的每一步沿用原模型，租約每次使用刷新，滑動有效期兩小時。
-5. 若原模型熔斷或不再提供，舊租約被移除，下一次請求重新平衡；同一個請求內的
+   綁定數相同時按 route 順序循環分配。普通 session pin 也計入模型綁定數。
+4. 同一 Session 後續的每一步沿用原模型，綁定每次使用刷新，滑動有效期兩小時。
+5. 若原模型熔斷或不再提供，舊綁定被移除，下一次請求重新平衡；同一個請求內的
    既有 failover 規則不變。
 
-這裡的「負載」是**活躍 Session 租約數**，不是即時 tok/s、進行中請求數或每分鐘
+這裡的「負載」是**活躍 Session 綁定數**，不是即時 tok/s、進行中請求數或每分鐘
 配額用量。它解決的是多個 Agent Session 長期全落在 route 第一名的問題，不宣稱能
-預測某顆模型當下快慢。租約只存在記憶體，OpenVidia 重開後全部清除；最多保留
-1,024 筆，超額時淘汰最久未使用的租約。
+預測某顆模型當下快慢。綁定只存在記憶體，OpenVidia 重開後全部清除；最多保留
+1,024 筆，超額時淘汰最久未使用的綁定。
 
 OpenVidia 仍共用同一個 key pool。兩把 key、每把上限 28 RPM 時，所有 Session、
 所有模型的總輸送量上限仍是 56 RPM。分散模型讓多個對話較能並行使用這 56 RPM，
@@ -125,7 +125,7 @@ Team 功能本身不會把任何一句話自動拆成平行工作。Lead 要把�
 ## 5. 驗證
 
 讓 DSH 團隊開始一輪工作後，查看受保護的 `GET /api/status` 的 `team` 欄位，或看
-Dashboard 自動路由旁的活躍團隊租約提示：
+Dashboard 自動路由旁的活躍團隊綁定提示：
 
 ```json
 "team": {
@@ -146,9 +146,9 @@ Dashboard 自動路由旁的活躍團隊租約提示：
 }
 ```
 
-`team_pins` 是團隊模式持有的 Session 租約；`pins_total` 還包括一般 session pin。
+`team_pins` 是團隊模式持有的 Session 綁定；`pins_total` 還包括一般 session pin。
 剛建立三個 worker 時，若目標 route 有三個可用候選，應該看到三個模型各一筆；
-同一 worker 後續步驟不應新增第四筆租約。
+同一 worker 後續步驟不應新增第四筆綁定。
 
 實作與回歸測試在 `rust/crates/ov-app/src/route.rs`、`routing.rs` 和
 `rust/crates/ov-app/src/proxy.rs`；完整的代理路徑測試在

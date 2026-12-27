@@ -830,7 +830,7 @@ test('selection mode is loaded and switching to auto is persisted', async () => 
   assert.match(d.nodes.get('selectionStatus').textContent, /Auto routing/)
 })
 
-test('auto routing shows active DSH team leases and their model distribution', () => {
+test('auto routing shows DSH team bindings even at zero and their model distribution', () => {
   const d = dashboard(async () => reply({}))
   d.run("activeModel = 'vendor/current'; selectionMode = 'auto'")
   d.run(`teamStatus = {
@@ -839,12 +839,16 @@ test('auto routing shows active DSH team leases and their model distribution', (
   }; renderSelectionMode()`)
   const status = d.nodes.get('selectionStatus')
   assert.match(status.textContent, /Auto routing \(default model: vendor\/current\)/)
-  assert.match(status.textContent, /3 team leases/)
+  assert.match(status.textContent, /3 team sessions/)
   assert.match(status.attrs.title, /vendor\/a: 2/)
   assert.match(status.attrs.title, /vendor\/b: 1/)
-  // Fixed mode ignores team routing, so its status line must not imply leases.
-  d.run("selectionMode = 'fixed'; renderSelectionMode()")
-  assert.doesNotMatch(status.textContent, /team leases/)
+  // Zero is shown too, so an upgraded page is distinguishable from a stale bundle.
+  d.run("teamStatus = { team_pins: 0, team_by_model: {} }; renderSelectionMode()")
+  assert.match(status.textContent, /0 team sessions/)
+  assert.equal(status.attrs.title, undefined)
+  // Fixed mode ignores team routing, so its status line must not imply bindings.
+  d.run("teamStatus = { team_pins: 3, team_by_model: { 'vendor/a': 3 } }; selectionMode = 'fixed'; renderSelectionMode()")
+  assert.doesNotMatch(status.textContent, /team sessions/)
   assert.equal(status.attrs.title, undefined)
 })
 
