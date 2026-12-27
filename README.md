@@ -21,7 +21,7 @@ OpenAI-compatible client.
 
 > **Fork notice — `okiedokie404/openvidia_lan`, version 3.2.0**
 >
-> This checkout is a feature fork of upstream OpenVidia 3.0.3. It adds the LAN/Tailscale access mode, redesigned English/Traditional Chinese dashboard, durable paced and resumable model probes, Super VL/native reasoning corrections, forced zero-argument tool protection, slow-vs-hard model health, session pinning, content-free loop diagnostics, CJK-aware compaction estimates and effective payload preview. The failover layer is hardened for real-world model death: account-scoped 404s no longer stop key rotation, swap candidates come from the routing table the user maintains, and a 404 may downgrade to the best usable model as a last resort. The release commands below that point at `autcir/openvidia` download upstream artifacts; until this fork publishes its own artifacts, build and install from this checkout (on Linux see the [LAN quickstart](docs/rust/LINUX-QUICKSTART-LAN.md)).
+> This checkout is a feature fork of upstream OpenVidia 3.0.3. It adds the LAN/Tailscale access mode, redesigned English/Traditional Chinese dashboard, durable paced and resumable model probes, Super VL/native reasoning corrections, forced zero-argument tool protection, slow-vs-hard model health, session pinning, content-free loop diagnostics, CJK-aware compaction estimates and effective payload preview. DSH Team workers can share the `openvidia` alias while OpenVidia gives each Agent Session a stable lease and spreads concurrent sessions across the usable models in its route. The failover layer is hardened for real-world model death: account-scoped 404s no longer stop key rotation, swap candidates come from the routing table the user maintains, and a 404 may downgrade to the best usable model as a last resort. The release commands below that point at `autcir/openvidia` download upstream artifacts; until this fork publishes its own artifacts, build and install from this checkout (on Linux see the [LAN quickstart](docs/rust/LINUX-QUICKSTART-LAN.md)).
 >
 > **Fork documentation**
 >
@@ -30,6 +30,7 @@ OpenAI-compatible client.
 > - [Original LAN/WebUI handoff](docs/rust/LAN-AND-WEBUI-CHANGES.md) — detailed previous-model history, later expanded with takeover corrections.
 > - [Linux LAN installation and service guide](docs/rust/LINUX-QUICKSTART-LAN.md)
 > - [Smart routing, traffic diagnostics, session pinning and reasoning policy](docs/rust/SMART-ROUTING.md)
+> - [DSH Team model routing setup](docs/rust/DSH-TEAM-ROUTING.md) — per-Agent Session leases, multi-model spread, exact DSH profile fields and verification
 > - [Changelog](CHANGELOG.md)
 
 `main` is the Rust implementation. There is no Python runtime and no PyO3 in
@@ -229,7 +230,12 @@ health views but never reorder a route. When every listed model is unavailable
 the proxy falls back to an equal-or-stronger model and answers `503` with
 `Retry-After` when none qualifies — never a weaker model in silence.
 `x-openvidia-route` selects a route for one request and `x-openvidia-agent`
-filters it by agent. Details and the route file format are in
+filters it by agent. With `x-openvidia-team: 1`, each DSH Agent Session is
+pinned to its own lease and concurrent sessions are spread over the currently
+usable candidates of the matched route; a worker keeps its model for later
+turns, explicit `provider/model` requests stay exact, and an unavailable model
+releases its lease for the next turn to rebalance. See the
+[DSH Team setup](docs/rust/DSH-TEAM-ROUTING.md). Details and the route file format are in
 [docs/rust/SMART-ROUTING.md](docs/rust/SMART-ROUTING.md).
 
 ### Rotation and timeouts
@@ -364,6 +370,7 @@ openvidia_lan (3.2.0 fork)
 │   │   openvidia / claude-* / gpt-* / empty aliases
 │   ├── listed order = preference order; never auto-reordered by traffic
 │   ├── session pinning: a conversation sticks to the model that served it
+│   ├── DSH Team: one stable lease per Agent Session; concurrent workers spread over route candidates
 │   ├── x-openvidia-route and x-openvidia-agent select/filter for one request
 │   └── every listed model dead → equal-or-stronger repair, 503 otherwise
 │

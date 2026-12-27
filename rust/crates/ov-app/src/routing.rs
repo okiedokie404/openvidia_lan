@@ -153,6 +153,42 @@ impl Routing {
             .map(|(_, e)| e.as_slice())
     }
 
+    /// Proven models for a route, in preference order, after agent filtering.
+    /// Used by team-aware routing to spread concurrent agent sessions across
+    /// the models the user already listed for that route. Duplicate model
+    /// entries are ignored. This never admits a model outside the route.
+    pub fn proven_models(
+        &self,
+        key: &str,
+        agente: Option<&str>,
+        rules: &Rules<'_>,
+    ) -> Vec<String> {
+        let Some(entries) = self.resolved_entries(key) else {
+            return Vec::new();
+        };
+        let mut candidates = Vec::new();
+        for entry in entries {
+            if let Some(agent) = agente
+                && !entry.agente.is_empty()
+                && entry.agente != agent
+            {
+                continue;
+            }
+            if (rules.has_proof)(&entry.modello) && !candidates.contains(&entry.modello) {
+                candidates.push(entry.modello.clone());
+            }
+        }
+        // `order` may reorder proven candidates but can never admit a model
+        // outside the route or duplicate one.
+        let mut ordered = Vec::new();
+        for model in (rules.order)(candidates.clone()) {
+            if candidates.contains(&model) && !ordered.contains(&model) {
+                ordered.push(model);
+            }
+        }
+        ordered
+    }
+
     /// Resolve a route key with the documented shorthand: `kind:level:any`
     /// matches every duration, and `kind:level` matches every duration too
     /// (for example `vision:hard`). Exact keys always win.
@@ -396,5 +432,66 @@ mod tests {
             ),
             Selection::Model("nvidia/nemotron-3.5-super-vl-120b-a12b".into())
         );
+    }
+
+    #[test]
+    fn proven_models_keeps_route_order_and_applies_agent_and_proof_filters() {
+        let r = parse(FILE);
+        let both = [
+            "thinkingmachines/inkling-2-small",
+            "z-ai/glm-5.3-flash",
+        ];
+        let proven = r.proven_models(
+            "code:medium:short",
+            None,
+            &Rules {
+                has_proof: &|m| both.contains(&m),
+                order: &|models| models.into_iter().rev().collect(),
+                equal_or_stronger: &|_| None,
+                retry_after_s: 15,
+            },
+        );
+        assert_eq!(proven, ["z-ai/glm-5.3-flash", "thinkingmachines/inkling-2-small"]);
+        let opencode = r.proven_models(
+            "code:medium:short",
+            Some("opencode"),
+            &Rules {
+                has_proof: &|m| both.contains(&m),
+                order: &|models| models,
+                equal_or_stronger: &|_| None,
+                retry_after_s: 15,
+            },
+        );
+        assert_eq!(opencode, ["thinkingmachines/inkling-2-small"]);
+    }
+
+    #[test]
+    fn proven_models_deduplicates_and_rejects_unlisted_reordering_entries() {
+        let r = parse(
+            r#"{"rotte": {"code:medium:short": [
+                {"modello": "vendor/a"},
+                {"modello": "vendor/b"},
+                {"modello": "vendor/a"},
+                {"modello": "vendor/offline"}
+            ]}}"#,
+        );
+        let models = r.proven_models(
+            "code:medium:short",
+            None,
+            &Rules {
+                has_proof: &|m| m != "vendor/offline",
+                order: &|_| {
+                    vec![
+                        "vendor/b".into(),
+                        "vendor/unlisted".into(),
+                        "vendor/b".into(),
+                        "vendor/a".into(),
+                    ]
+                },
+                equal_or_stronger: &|_| None,
+                retry_after_s: 15,
+            },
+        );
+        assert_eq!(models, ["vendor/b", "vendor/a"]);
     }
 }

@@ -80,7 +80,7 @@ fn upstream_payload(st: &AppState) -> Value {
 }
 
 pub const FORK_ID: &str = "okiedokie404/openvidia_lan";
-pub const FORK_FEATURES: [&str; 10] = [
+pub const FORK_FEATURES: [&str; 11] = [
     "lan-access",
     "probe-pacer",
     "durable-probe-jobs",
@@ -91,6 +91,7 @@ pub const FORK_FEATURES: [&str; 10] = [
     "cjk-aware-compaction",
     "payload-preview",
     "soft-latency-health",
+    "dsh-team-awareness",
 ];
 
 async fn status(State(st): State<Arc<AppState>>) -> Response {
@@ -102,6 +103,7 @@ async fn status(State(st): State<Arc<AppState>>) -> Response {
             "cooldowns": total - live.min(total), "upstream": upstream_payload(&st),
             "keys_file_differs": crate::keycheck::state_differs(&st),
             "capacity": st.capacity_json(),
+            "team": crate::route::team_status(&st),
             "build": {
                 "version": env!("CARGO_PKG_VERSION"),
                 "fork": FORK_ID,

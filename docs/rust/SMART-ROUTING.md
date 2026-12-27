@@ -34,14 +34,41 @@ aliases, but explicit `provider/model` requests and the manual
 ### Session pinning
 
 An automatic-alias client can send `x-openvidia-session: <id>` (1–128 characters,
-letters/digits or `- _ . :`). The first request for that id + requested alias +
-`x-openvidia-agent` chooses normally and stores the served model in memory for
-two hours. Subsequent requests with the same session reuse that model, so a
-multi-turn coding session does not hop between models as its text grows or
-traffic ranking changes. Pins refresh on use, are capped at 1,024 entries, and
-are discarded immediately if that model's circuit opens. Explicit
-`provider/model` requests and `x-openvidia-route` are never pinned. A client that
-sends no session header keeps the original per-request behaviour.
+letters/digits or `- _ . :`). OpenVidia also reads `x-session-affinity`,
+`x-session-id`, `session_id` or `session-id` in that order, then a valid string
+`prompt_cache_key` in the JSON body. The first request for that id + requested
+alias + `x-openvidia-agent` chooses normally and stores the served model in
+memory for two hours. Subsequent requests with the same session reuse that
+model, so a multi-turn coding session does not hop between models as its text
+grows or traffic ranking changes. Pins refresh on use, are capped at 1,024
+entries, and are discarded immediately if that model's circuit opens or it is
+marked not served. Explicit `provider/model` requests and `x-openvidia-route`
+are never pinned. A client that sends no session identity keeps the original
+per-request behaviour.
+
+### Team-aware routing
+
+`x-openvidia-team: 1` opts automatic aliases into team routing. Instead of every
+new session taking the route's first usable model, OpenVidia counts active
+leases across all models and reserves the least-used usable candidate from the
+matched route; equal counts use a rotating tie-break. Selection and reservation
+happen under one lock, so concurrent starts see each other's lease. The session
+then stays on that model for the same sliding two-hour TTL. All active pins,
+including ordinary session pins, count toward a model's leases. This metric is
+session leases, not live RPM or in-flight requests.
+
+Only candidates already listed for the request's route are considered; the
+feature never imports models from another route. If the pinned model becomes
+unavailable the lease is removed and the next request rebalances. Fixed mode
+ignores team routing, explicit `provider/model` and `x-openvidia-route` stay
+exact, and a route with one usable candidate cannot spread. In team mode,
+OpenVidia consumes and removes the body's `prompt_cache_key` before forwarding,
+because it is session transport rather than an NVIDIA payload field; ordinary
+clients without the team header keep their own field. The exact DSH pi-ai
+profile and `instradamento.json` setup are in [DSH-TEAM-ROUTING.md](DSH-TEAM-ROUTING.md).
+Active lease counts are exposed as `team` in protected `GET /api/status` and
+summarized beside the Auto status in the dashboard. Pins are in memory and do
+not survive a proxy restart.
 
 ## Route file
 

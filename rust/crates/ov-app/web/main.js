@@ -2,6 +2,7 @@ let theme = localStorage.getItem('openvidia-theme') || 'dark'
 let keys = []
 let activeModel = ''
 let selectionMode = 'auto'
+let teamStatus = null
 let fixedPanelOpen = false
 let allModels = []
 let presets = []
@@ -186,6 +187,7 @@ const I18N = {
     mode_fixed_tip: 'Use one fixed model for every client alias',
     selection_status_auto: 'Auto routing (default model: {model})',
     selection_status_fixed: 'Fixed: {model}',
+    selection_team_leases: ' · {count} team leases',
     fixed_model_label: 'Fixed model',
     fixed_apply: 'Apply', fixed_cancel: 'Cancel',
     fixed_no_model: 'Choose a fixed model first',
@@ -255,6 +257,7 @@ const I18N = {
     mode_fixed_tip: '所有客戶端 alias 都使用同一個固定模型',
     selection_status_auto: '自動路由（預設模型：{model}）',
     selection_status_fixed: '固定模型：{model}',
+    selection_team_leases: ' · 團隊租約 {count}',
     fixed_model_label: '固定模型',
     fixed_apply: '套用', fixed_cancel: '取消',
     fixed_no_model: '請先選擇固定模型',
@@ -381,6 +384,8 @@ async function updateRunningState() {
     $('startBtn').style.display = running ? 'none' : ''
     $('hKeyCount').textContent = `${st.keys || 0} keys`
     renderUpstream(st.upstream)
+    teamStatus = st.team || null
+    renderSelectionMode()
   } catch (_) {
     $('statusText').textContent = 'Offline'
     $('statusDot').querySelector('.pulse-dot').className = 'pulse-dot'
@@ -559,9 +564,17 @@ function renderSelectionMode() {
   const status = $('selectionStatus')
   if (status) {
     const model = activeModel || 'none'
-    status.textContent = selectionMode === 'fixed'
+    let text = selectionMode === 'fixed'
       ? t('selection_status_fixed').replace('{model}', model)
       : t('selection_status_auto').replace('{model}', model)
+    if (selectionMode === 'auto' && teamStatus && teamStatus.team_pins > 0) {
+      text += t('selection_team_leases').replace('{count}', String(teamStatus.team_pins))
+      status.setAttribute('title', Object.entries(teamStatus.team_by_model || {})
+        .map(([name, count]) => `${name}: ${count}`).join(' · '))
+    } else if (status.removeAttribute) {
+      status.removeAttribute('title')
+    }
+    status.textContent = text
   }
 }
 

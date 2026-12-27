@@ -530,6 +530,116 @@ async fn instradamento_changes_apply_without_a_restart() {
     assert_eq!(last_served(&e), KIMI);
 }
 
+// DSH Team gives every worker its own Session id in `prompt_cache_key` when
+// compat.promptCacheKeyMode is enabled. Team mode keeps that id inside
+// OpenVidia for a stable lease, spreads concurrent workers over the proven
+// route candidates, and never forwards the synthetic field to NVIDIA.
+#[tokio::test]
+async fn dsh_team_sessions_are_spread_pinned_and_transport_field_is_stripped() {
+    let e = env_with_routing(json!({"rotte": {
+        "code:medium:short": [
+            {"agente": "", "modello": ALIVE},
+            {"agente": "", "modello": KIMI},
+            {"agente": "", "modello": LIGHTNING}
+        ]
+    }}))
+    .await;
+    mount_model(&e.server, ALIVE, chat_ok(ALIVE)).await;
+    mount_model(&e.server, KIMI, chat_ok(KIMI)).await;
+    mount_model(&e.server, LIGHTNING, chat_ok(LIGHTNING)).await;
+
+    let body = |session: &str| {
+        json!({
+            "model": "openvidia",
+            "prompt_cache_key": session,
+            "messages": [{"role": "user", "content": "Fix this bug"}],
+            "tools": [{"type": "function", "function": {"name": "read_file"}}]
+        })
+    };
+    let post_team = |payload: Value| {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("host", "localhost:1919")
+            .header("content-type", "application/json")
+            .header("x-openvidia-team", "1")
+            .header("x-openvidia-agent", "dsh")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        e.built.router.clone().oneshot(request)
+    };
+
+    let mut first_session_model = String::new();
+    let mut picks = Vec::new();
+    for n in 0..3 {
+        let response = post_team(body(&format!("dsh-session-{n}"))).await.unwrap();
+        let status = response.status().as_u16();
+        let served = response
+            .headers()
+            .get("x-openvidia-served-model")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(status, 200, "session {n}");
+        if n == 0 {
+            first_session_model = served.clone();
+        }
+        picks.push(served);
+    }
+    let mut expected = vec![ALIVE.to_string(), KIMI.to_string(), LIGHTNING.to_string()];
+    expected.sort();
+    picks.sort();
+    assert_eq!(picks, expected, "three new workers must occupy three distinct leases");
+
+    // A later turn of the same Agent Session keeps its first model.
+    let response = post_team(body("dsh-session-0")).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-openvidia-served-model")
+            .and_then(|v| v.to_str().ok()),
+        Some(first_session_model.as_str())
+    );
+
+    let team = ov_app::route::team_status(&e.built.state);
+    assert_eq!(team["team_pins"], 3, "{team}");
+
+    // A dead pinned model loses its lease; the same session rebalances onto
+    // another usable candidate on its next turn.
+    for _ in 0..3 {
+        e.built.state.pool.record_model_result(
+            &first_session_model,
+            ModelResult {
+                status: 500,
+                ..ModelResult::default()
+            },
+        );
+    }
+    assert!(e.built.state.pool.is_model_unavailable(&first_session_model));
+    let response = post_team(body("dsh-session-0")).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let replacement = response
+        .headers()
+        .get("x-openvidia-served-model")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert_ne!(replacement, first_session_model);
+    let team = ov_app::route::team_status(&e.built.state);
+    assert_eq!(team["team_pins"], 3, "replacement refreshes the same session lease: {team}");
+
+    let received = e.server.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 5, "every request reached the upstream mock");
+    for request in received {
+        let sent: Value = serde_json::from_slice(&request.body).unwrap();
+        assert!(
+            sent.get("prompt_cache_key").is_none(),
+            "OpenVidia lease key leaked upstream: {sent}"
+        );
+    }
+}
+
 // Defect 2. An open circuit with `fallback: auto` swaps to a model of an equal class
 // (`proxy_app.py:845-880`), names the swap in the headers and logs it.
 #[tokio::test]

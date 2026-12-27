@@ -5,6 +5,24 @@ All notable changes to OpenVidia will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **DSH Team-aware routing.** `x-openvidia-team: 1` makes automatic aliases give
+  each DSH Agent Session its own two-hour sliding model lease. New concurrent
+  sessions are assigned atomically to the least-leased usable candidate of
+  their matched `instradamento.json` route, with a rotating tie-break, so a
+  Lead and its subagents no longer all start on the route's first model. A
+  session keeps its model across turns; an open circuit or `not-served` model
+  loses its lease and the next turn rebalances. Explicit `provider/model`
+  requests, `x-openvidia-route` and Fixed mode stay exact. OpenVidia reads DSH
+  pi-ai's per-Session `prompt_cache_key`, removes that transport field before
+  forwarding to NVIDIA in team mode, reports active leases in
+  `GET /api/status.team`, and shows the count beside Auto routing in the
+  dashboard. Setup and limits are documented in
+  [docs/rust/DSH-TEAM-ROUTING.md](docs/rust/DSH-TEAM-ROUTING.md).
+
 ## [3.2.0] - 2026-12-26
 
 Fork release based on OpenVidia LAN 3.1.0.

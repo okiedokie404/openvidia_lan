@@ -538,6 +538,11 @@ async fn catch_all(
             Ok(None) => {}
             Err(fail) => return failure_response(fail),
         }
+        // `choose` reads DSH's per-Agent Session id from `prompt_cache_key`.
+        // It is OpenVidia routing transport, so never relay it to NVIDIA.
+        if crate::route::strip_session_transport(&parts.headers, p) {
+            raw_body = None;
+        }
         let model = p
             .get("model")
             .and_then(Value::as_str)
