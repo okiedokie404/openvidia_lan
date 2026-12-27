@@ -5,9 +5,20 @@ All notable changes to OpenVidia will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.2.0] - 2026-12-26
+
+Fork release based on OpenVidia LAN 3.1.0.
 
 ### Fixed
+
+- `qwen/qwen4-35b-a3b` rejects OpenAI's `reasoning_effort` with a bare
+  `Invalid request` 400; OpenCode 2.6.7 sends that field for any model it
+  declares reasoning-capable, so every direct call to qwen4-35b failed even
+  before rotation ran. `normalize_payload` now removes the field for the
+  functions on the measured reject list (exactly this model, measured
+  26 Dec: the field alone 400s, the same payload without it answers). Models
+  without rejection evidence keep it. The strip runs on the final attempt, so
+  direct calls and swap targets both survive.
 
 - `nvidia/nemotron-3-ultra-550b-a55b` had no `fallback_to` in the shipped
   defaults, and no preset or validated model of its `frontier` class may be
@@ -135,6 +146,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still returns as is.
 
 ### Added
+
+- A rejection now names its payload shape: next to the `request rejected by <model>: <detail>` line, the dashboard log records the top-level field names of the payload that reached the model (never values), so a bare `Invalid request` 400 can be attributed to the offending field instead of guessing. Direct calls and swap targets both log it.
 
 - Week-scale measured-speed history. Every completed request is folded into a
   content-free daily rollup (`traffic-daily.jsonl`, 30 days) of per-model

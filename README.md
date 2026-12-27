@@ -4,7 +4,7 @@
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow)
 ![Stars](https://img.shields.io/github/stars/okiedokie404/openvidia_lan?style=social)
 ![Last Commit](https://img.shields.io/github/last-commit/okiedokie404/openvidia_lan)
-![Fork version](https://img.shields.io/badge/version-3.1.0%20fork-blue)
+![Fork version](https://img.shields.io/badge/version-3.2.0%20fork-blue)
 
 **Multi-key proxy for NVIDIA NIM with bounded failover and a browser dashboard.**
 
@@ -19,12 +19,13 @@ aliases by content, normalizes provider payloads and serves its own dashboard. I
 works with OpenCode, Codex CLI, Claude Code, the Antigravity desktop app and any
 OpenAI-compatible client.
 
-> **Fork notice — `okiedokie404/openvidia_lan`, version 3.1.0**
+> **Fork notice — `okiedokie404/openvidia_lan`, version 3.2.0**
 >
 > This checkout is a feature fork of upstream OpenVidia 3.0.3. It adds the LAN/Tailscale access mode, redesigned English/Traditional Chinese dashboard, durable paced and resumable model probes, Super VL/native reasoning corrections, forced zero-argument tool protection, slow-vs-hard model health, session pinning, content-free loop diagnostics, CJK-aware compaction estimates and effective payload preview. The failover layer is hardened for real-world model death: account-scoped 404s no longer stop key rotation, swap candidates come from the routing table the user maintains, and a 404 may downgrade to the best usable model as a last resort. The release commands below that point at `autcir/openvidia` download upstream artifacts; until this fork publishes its own artifacts, build and install from this checkout (on Linux see the [LAN quickstart](docs/rust/LINUX-QUICKSTART-LAN.md)).
 >
 > **Fork documentation**
 >
+> - [Consolidated 3.2.0 implementation and handoff record](docs/rust/FORK-3.2.0-IMPLEMENTATION-RECORD.md) — the 3.2.0 failover hardening, reasoning-effort strip and diagnostics since 3.1.0, with verification status and open items.
 > - [Consolidated 3.1.0 implementation and handoff record](docs/rust/FORK-3.1.0-IMPLEMENTATION-RECORD.md) — complete timeline, all previous-model and takeover changes, API/state contracts, verification and remaining gaps.
 > - [Original LAN/WebUI handoff](docs/rust/LAN-AND-WEBUI-CHANGES.md) — detailed previous-model history, later expanded with takeover corrections.
 > - [Linux LAN installation and service guide](docs/rust/LINUX-QUICKSTART-LAN.md)
@@ -349,7 +350,7 @@ What this fork (`okiedokie404/openvidia_lan`) adds over upstream OpenVidia
 upstream or Python installation can be taken over without re-entering keys.
 
 ```text
-openvidia_lan (3.1.0 fork)
+openvidia_lan (3.2.0 fork)
 │
 ├── Access beyond localhost
 │   ├── LAN / Tailscale: the proxy binds beyond loopback and serves other
@@ -374,6 +375,7 @@ openvidia_lan (3.1.0 fork)
 │   ├── vision: image requests only land on models with a fresh vision proof
 │   ├── 404: skips the key's account, not the key; model excluded 120 s;
 │   │   bounded multi-hop (≤4), a 400 on a swap target hops on
+│   ├── 3.2.0: qwen4-35b strips reasoning_effort; rejections name the payload’s top-level fields
 │   └── every swap announced in headers, reply model field and failover.jsonl
 │
 ├── Dashboard (English / Traditional Chinese)
@@ -402,7 +404,7 @@ openvidia_lan (3.1.0 fork)
     ├── daily coding bench with nightly timer; Team for Antigravity plugin
     │   (plugins/, swarm workers + Bench/Providers/Brain side panel)
     ├── fork identity in `openvidia-rs --version` and /api/status
-    └── docs: SMART-ROUTING, LINUX-QUICKSTART-LAN, FORK-3.1.0-IMPLEMENTATION-RECORD
+    └── docs: SMART-ROUTING, LINUX-QUICKSTART-LAN, FORK-3.2.0-IMPLEMENTATION-RECORD, FORK-3.1.0-IMPLEMENTATION-RECORD
 ```
 
 ---
