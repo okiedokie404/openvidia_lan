@@ -345,6 +345,20 @@ pub struct Request<'a> {
 }
 
 /// Port of `_upstream_error_message` / `_failure_message`.
+/// Top-level field names of the outgoing payload, never values: the shape of
+/// what the model rejected, without echoing request content to the log.
+fn payload_keys(req: &Request<'_>) -> String {
+    req.payload
+        .as_ref()
+        .and_then(Value::as_object)
+        .map(|o| {
+            let mut keys: Vec<&str> = o.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            keys.join(", ")
+        })
+        .unwrap_or_else(|| "no payload".to_string())
+}
+
 pub fn error_message(outcome: &Outcome, fallback: &str) -> String {
     let detail = detail_from_body(&outcome.body);
     let status = outcome.status;
@@ -870,6 +884,7 @@ async fn forward_inner(
                 detail
             };
             st.log(&format!("request rejected by {model}: {why}"));
+            st.log(&format!("  rejected payload fields: {}", payload_keys(req)));
         }
         return Err(Failure {
             status: if last_status == 0 { 400 } else { last_status },
@@ -1026,6 +1041,7 @@ async fn forward_inner(
             String::new()
         };
         st.log(&format!("request rejected by {model}{hops}: {why}"));
+        st.log(&format!("  rejected payload fields: {}", payload_keys(req)));
         return Err(Failure {
             status: if last_status == 0 { 400 } else { last_status },
             body: json!({"error": error_message(&outcome, "request rejected"), "last_upstream_status": last_status}),
